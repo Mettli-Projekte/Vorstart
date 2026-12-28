@@ -1,0 +1,410 @@
+/* Rechenkern: Datum, Trainingsplan, Datei-Import (FIT/TCX/GPX/CSV), Belastung, Erholung, Ernährung. Kein DOM ausser DOMParser. */
+(function (root) {
+'use strict';
+const pad = n => String(n).padStart(2, '0');
+const iso = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const day = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d, 12); };
+const add = (s, n) => { const d = day(s); d.setDate(d.getDate() + n); return iso(d); };
+const diff = (a, b) => Math.round((day(b) - day(a)) / 864e5);
+const monday = s => add(s, -((day(s).getDay() + 6) % 7));
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+const r5 = x => Math.round(x / 5) * 5;
+
+/* ---------- Trainingsplan ---------- */
+const HOURS = [5.5,6,6.5,5, 7,7.5,8,6, 8.5,9,9.5,7, 10,10.5,11.5,8, 12,13,13.5,9.5, 13.5,14.5,11,15, 8.5,6.5,3];
+const LONGRUN = [55,60,65,45, 70,75,80,55, 85,90,95,65, 100,105,115,75, 120,130,135,80, 140,145,90,150, 75,60,0];
+/* Für Läufer mit langem Lauf ab etwa 2:15 h als Ausgangsbasis */
+const LONGHI = [75,90,100,70, 95,105,115,75, 110,120,130,80, 125,135,145,85, 135,145,150,90, 150,150,90,150, 80,60,0];
+/* Zügiges Bergablaufen in Minuten je langem Lauf */
+const DOWN = [0,5,7,0, 8,10,12,0, 14,16,18,0, 18,20,22,0, 22,20,18,0, 10,8,0,8, 0,0,0];
+const N = HOURS.length;
+const PHASES = [['Grundlage', 0, 12], ['Aufbau', 12, 20], ['Spitze', 20, 24], ['Tapering', 24, 27]];
+const phaseOf = i => PHASES.find(p => i >= p[1] && i < p[2])[0];
+const isDeload = i => i < 20 && i % 4 === 3 || i === 22;
+
+function weekHours(i, prof) {
+  const start = prof.startHours || 6, peak = Math.max(start, Math.min(15, (prof.weekendMax || 8) + 4));
+  const t = HOURS[i];
+  return t <= 6 ? t * start / 6 : start + (t - 6) / 9 * (peak - start);
+}
+
+function buildPlan(prof) {
+  if (!prof || !prof.raceDate) return { weeks: [], sessions: [] };
+  const last = monday(prof.raceDate), start = prof.planStart || add(last, -7 * (N - 1));
+  const weeks = [], sessions = [], longs = prof.longRun ? [prof.longRun] : [];
+  const mix = clamp(((prof.longRun || 60) - 60) / 75, 0, 1), LR = LONGRUN.map((x, i) => x + (LONGHI[i] - x) * mix);
+  const w = p => prof.ftp ? Math.round(prof.ftp * p) : null;
+  const watts = (a, b) => prof.ftp ? `${w(a)}–${w(b)} W` : `${Math.round(a * 100)}–${Math.round(b * 100)} % der FTP`;
+  for (let i = 0; i < N; i++) {
+    const mon = add(last, -7 * (N - 1 - i));
+    if (mon < monday(start)) continue;
+    const ph = phaseOf(i), dl = isDeload(i), H = weekHours(i, prof), wk = [];
+    const cap = prof.weekdayMax || 60;
+    const put = (d, sport, title, min, IF, o) => {
+      if (min < 10) return;
+      const id = 'w' + pad(i + 1) + '-' + d + sport + (o && o.sfx || '');
+      wk.push(Object.assign({ id, week: i, date: add(mon, d), sport, title, min: r5(min), IF, mod: 0, high: 0, load: Math.round(min / 60 * IF * IF * 100), key: false }, o));
+    };
+    const block = i % 4, flat = prof.terrain === 'flach', bergtag = flat && i < 20 && block === 2;
+    const brems = flat ? `Bremskraft: Step-downs oder Bulgarische Kniebeugen, ${bergtag ? '2 Sätze (Sonntag ist Bergtag)' : '3 × 6–8 je Bein'}, 3–4 s absenken` : 'Step-downs, 3 Sekunden absenken';
+    if (i === N - 1) {
+      put(1, 'run', 'Kurzer Lauf mit Renntempo', 40, .74, { mod: 12, zone: 'locker, 3 × 4 min Renntempo', purpose: 'Intensität halten, ohne Müdigkeit aufzubauen.', steps: ['15 min locker', '3 × 4 min Renntempo, 2 min Trab', 'locker auslaufen'] });
+      put(2, 'swim', 'Schwimmen, Wassergefühl', 35, .7, { mod: 6, zone: 'locker', purpose: 'Technik und Neo prüfen.', steps: ['10 min einschwimmen', '6 × 50 m im Renntempo', 'ausschwimmen'] });
+      put(3, 'bike', 'Rad-Check', 55, .7, { mod: 15, zone: watts(.56, .76), purpose: 'Material testen, kurz Renntempo spüren.', steps: ['25 min locker', '3 × 5 min bei ' + watts(.7, .76), 'locker heim'] });
+      put(5, 'bike', 'Aktivierung am Vortag', 20, .6, { zone: 'sehr locker', purpose: 'Kreislauf anregen, dann Beine hoch.', steps: ['20 min locker mit 3 kurzen Antritten'] });
+      wk.push({ id: 'race', week: i, date: prof.raceDate, sport: 'race', title: prof.raceName || 'Wettkampf', min: 0, IF: .7, load: 0, key: true, zone: 'Renntag', purpose: '3,8 km Schwimmen, 180 km Rad, 42,2 km Lauf.', steps: ['Verpflegung ab den ersten Radminuten', 'Rad kontrolliert, Lauf gleichmäßig'] });
+    } else {
+      /* Montag bleibt nach dem langen Lauf frei. Kraft in der Grundlage: Freitag lang, Dienstag kurz */
+      const maxK = i >= 4, SCHWER = '4–6 Wdh. mit einem Gewicht, das du höchstens 6–8-mal schaffst';
+      if (ph === 'Grundlage') put(4, 'strength', dl ? 'Kraft, weniger Sätze' : maxK ? 'Maximalkraft und Sprünge' : 'Kraft Gewöhnung', dl ? 30 : 45, .55, maxK
+        ? { zone: (dl ? '2 × ' : '3 × ') + SCHWER, purpose: 'Schwere Lasten plus Sprünge verbessern Laufökonomie und Leistung stärker als leichtes Krafttraining.', steps: ['10 min aufwärmen, Gewicht in 3–4 Sätzen steigern', '3 × 6 Pogo- oder Kastensprünge', 'Kniebeuge oder Beinpresse', 'Rumänisches Kreuzheben', 'Wadenheben schwer', brems, 'Rudern oder Latzug, Seitstütz', '2–3 min Pause je schwerem Satz'] }
+        : { zone: dl ? '2 × 10 Wdh., leicht' : `3 × ${[12, 10, 8][i]} Wdh., 3 weitere wären noch möglich`, purpose: 'Technik und Sehnen auf schwere Lasten ab Woche 5 vorbereiten.', steps: ['Kniebeuge', 'Rumänisches Kreuzheben', 'Step-downs, langsam absenken', 'Wadenheben', 'Rudern', 'Seitstütz'] });
+      /* Dienstag Lauf */
+      const dr = dl ? 40 : ph === 'Grundlage' ? (i < 4 ? 45 : 50) : ph === 'Tapering' ? 45 : ph === 'Spitze' ? cap - 10 : cap;
+      if (dl) put(1, 'run', 'Lauf locker', dr, .68, { zone: 'Zone 2, Gespräch möglich', purpose: 'Entlastung: Umfang runter, Rhythmus halten.', steps: ['durchgehend locker'] });
+      else if (flat && ph === 'Grundlage' && block === 0) put(1, 'run', 'Rampen- oder Treppensprints', dr, .76, { high: 5, zone: 'locker plus kurze harte Anstiege', purpose: 'Laufkraft bergauf. Dafür reichen Brücke, Damm, Rampe oder Treppe.', steps: ['15 min einlaufen', '8 × 30–45 s kräftig hoch, runter gehen', 'auslaufen'] });
+      else if (flat && ph === 'Grundlage' && block === 1) put(1, 'run', 'Bergintervalle auf dem Laufband', dr, .8, { key: true, high: 12, zone: 'hart, aber gleichmäßig, Laufband auf 6–8 %', purpose: 'Ersetzt lange Anstiege für Herz und Lunge, ohne Bergab-Belastung.', steps: ['12 min einlaufen', `${i < 4 ? 4 : 5} × 3 min bei 6–8 % Steigung, 2 min flach locker`, 'ohne Laufband: gleiche Intervalle flach oder gegen den Wind', 'auslaufen'] });
+      else if (flat && ph === 'Grundlage') put(1, 'run', 'Rampenrunde rauf und runter', dr, .77, { mod: 10, down: 5, zone: 'hoch zügig, runter kontrolliert schnell', purpose: 'Viele kurze Abstiege statt eines langen. Bereitet auf den Bergtag am Sonntag vor.', steps: ['12 min einlaufen', '10 × etwa 1 min hoch, 30 s zügig runter, kurze schnelle Schritte', 'ideal sind 5–10 % Gefälle, keine Treppen hinunterrennen', 'auslaufen'] });
+      else if (ph === 'Grundlage' && block === 0) put(1, 'run', 'Hügelsprints', dr, .76, { trail: true, high: 5, zone: 'locker plus kurze harte Anstiege', purpose: 'Laufkraft bergauf, wenig Stoßbelastung.', steps: ['15 min einlaufen', '8 × 45 s bergauf kräftig, runter gehen', 'auslaufen'] });
+      else if (ph === 'Grundlage' && block === 1) put(1, 'run', 'Lange Bergintervalle', dr, .8, { trail: true, key: true, high: 12, zone: 'hart, aber gleichmäßig, Steigung etwa 8 %', purpose: 'Bergauf kommst du bei gleicher Anstrengung länger nah an die maximale Sauerstoffaufnahme als im Flachen.', steps: ['12 min einlaufen', `${i < 4 ? 4 : 5} × ${i < 4 ? 3 : 3} min bergauf, zurück traben`, 'auslaufen'] });
+      else if (ph === 'Grundlage') put(1, 'run', 'Berg rauf und runter', dr, .77, { trail: true, mod: 12, down: 6 + Math.floor(i / 4) * 2, zone: 'bergauf zügig, bergab kontrolliert schnell', purpose: 'Bergablaufen bremst exzentrisch. Kleine, regelmäßige Dosen schützen vor Muskelschäden.', steps: ['12 min einlaufen', `${4 + Math.floor(i / 4)} × 3 min bergauf zügig`, `dazwischen je 1:30–2 min bergab bei −8 bis −12 %, kurze schnelle Schritte`, 'auslaufen'] });
+      else if (ph === 'Aufbau') { const v = [['5 × 6 min', 30], ['6 × 6 min', 36], ['4 × 9 min bergauf', 36]][block]; put(1, 'run', block === 2 ? (flat ? 'Kontrollierte Schwelle, Laufband bergauf' : 'Kontrollierte Schwelle bergauf') : 'Kontrollierte Schwelle', dr, .83, { key: true, ctrl: true, trail: block === 2 && !flat, mod: v[1], zone: 'knapp unter Schwellenpuls, Anstrengung 6–7 von 10', purpose: 'Norwegisches Prinzip: viel Zeit knapp unter der Schwelle sammeln, ohne dich zu leeren.', steps: ['12 min einlaufen', v[0] + ', 60–90 s Trabpause', ...(flat && block === 2 ? ['Laufband auf 4–6 %, ohne Laufband flach laufen'] : []), 'erste Wiederholung bewusst zu leicht, erst am Ende steigern', 'am Schluss wären noch 1–2 Wiederholungen möglich', 'auslaufen'] }); }
+      else if (ph === 'Spitze') put(1, 'run', 'Lauf im Renntempo', dr, .78, { key: true, mod: 24, zone: 'geplantes Marathontempo', purpose: 'Renntempo automatisieren.', steps: ['15 min einlaufen', '3 × 8 min Renntempo, 2 min Trab', 'auslaufen'] });
+      else put(1, 'run', 'Kurzer Schwellenlauf', dr, .78, { key: true, mod: 15, zone: 'Zone 4, etwa Schwellenpuls', purpose: 'Im Tapering bleibt die Intensität, nur der Umfang fällt.', steps: ['15 min einlaufen', '3 × 5 min an der Schwelle, 3 min Trab', 'auslaufen'] });
+      if (ph === 'Grundlage' && maxK && !dl) put(1, 'strength', 'Kraft kurz', 20, .55, { zone: '2 × ' + SCHWER, purpose: 'Zweiter Kraftreiz am ohnehin harten Tag, mit drei Tagen Abstand zum Freitag.', steps: ['möglichst einige Stunden nach dem Lauf', '2 × 5 Sprünge', 'Beinpresse oder einbeinige Kniebeuge', 'Wadenheben schwer'] });
+      if (ph === 'Spitze' && !dl || i === 24) put(1, 'strength', 'Kraft Erhalt, kurz', 20, .55, { zone: '2 × ' + SCHWER, purpose: 'Wenige schwere Sätze, um den Kraftgewinn zu halten.', steps: ['Gewicht in 2–3 Sätzen steigern', 'Kniebeuge oder Beinpresse', 'Wadenheben schwer'] });
+      /* Mittwoch Schwimmen */
+      const sw = dl ? 45 : ph === 'Grundlage' ? (i < 4 ? 45 : 50) : ph === 'Tapering' ? 45 : cap;
+      put(2, 'swim', dl || ph === 'Grundlage' ? 'Schwimmen Technik' : 'Schwimmen Tempoausdauer', sw, ph === 'Grundlage' ? .7 : .8, dl || ph === 'Grundlage' ? { zone: 'locker, sauber', purpose: 'Wasserlage und Zug, das spart im Kanal am meisten Kraft.', steps: ['300 m einschwimmen', '8 × 50 m Technik', '6 × 100 m ruhig, 20 s Pause', 'ausschwimmen'] } : { mod: r5((8 + block * 2) * 1.8), zone: 'zügig, gleichmäßig', purpose: '3,8 km im gleichmäßigen Tempo vorbereiten.', steps: ['400 m einschwimmen', `${8 + block * 2} × 100 m zügig, 15 s Pause`, 'ausschwimmen'] });
+      /* Donnerstag Rad */
+      const test = i === 11 || i === 19;
+      const vo2 = block === 1 && ph === 'Aufbau';
+      const db = test ? 60 : dl ? 45 : cap + (ph === 'Aufbau' || ph === 'Spitze' ? 5 : 0);
+      if (test) put(3, 'bike', 'FTP-Test, 20 Minuten', db, .85, { key: true, high: 20, zone: 'maximal gleichmäßig', purpose: 'Leistungszonen prüfen. Neue FTP = 95 % der 20-Minuten-Leistung (Näherung).', steps: ['20 min einfahren mit 3 Antritten', '20 min so hart wie gleichmäßig möglich', 'ausfahren'] });
+      else if (dl) put(3, 'bike', 'Rad locker', db, .62, { zone: watts(.56, .7), purpose: 'Entlastung.', steps: ['locker, hohe Trittfrequenz'] });
+      else if (vo2) { const m = 4; put(3, 'bike', 'VO₂max-Intervalle', db, .86, { key: true, high: 5 * m, zone: watts(1.06, 1.15), purpose: 'Kleiner harter Anteil auf dem Rad, wo er die Gelenke am wenigsten belastet.', steps: ['12 min einfahren mit 3 Antritten', `5 × ${m} min bei ${watts(1.06, 1.15)}, 3 min locker`, 'ausfahren'] }); }
+      else if (ph === 'Grundlage') { const m = 8 + block * 2; put(3, 'bike', 'Sweet Spot', db, .8, { key: true, mod: 3 * m, zone: watts(.88, .94), purpose: 'Viel Reiz nahe der FTP in kurzer Zeit.', steps: ['10 min einfahren', `3 × ${m} min bei ${watts(.88, .94)}, 4 min locker`, 'ausfahren'] }); }
+      else if (ph === 'Aufbau') { const v = block === 0 ? [4, 8] : [3, 14]; put(3, 'bike', 'Kontrollierte Schwelle', db, .83, { key: true, ctrl: true, mod: v[0] * v[1], zone: watts(.9, .97), purpose: 'Norwegisches Prinzip: hoher Umfang knapp unter der Schwelle, kontrolliert statt ausbelastend.', steps: ['10 min einfahren', `${v[0]} × ${v[1]} min bei ${watts(.9, .97)}, 2 min locker`, 'unten im Bereich beginnen, nur die letzte Wiederholung oben', 'ausfahren'] }); }
+      else if (ph === 'Spitze') put(3, 'bike', 'Renntempo-Blöcke', db, .76, { key: true, mod: 40, zone: watts(.68, .78), purpose: 'Rennleistung in Aeroposition festigen.', steps: ['10 min einfahren', `2 × 20 min bei ${watts(.72, .78)}`, 'ausfahren'] });
+      else put(3, 'bike', 'Rad kurz und zügig', 50, .78, { key: true, mod: 18, zone: watts(.9, .97), purpose: 'Intensität halten, Müdigkeit abbauen.', steps: ['15 min locker', `3 × 6 min bei ${watts(.9, .97)}, 4 min locker`, 'ausfahren'] });
+      /* Freitag */
+      if (ph === 'Aufbau' && !dl) put(4, 'strength', 'Maximalkraft Erhalt', 40, .55, { zone: '3 × ' + SCHWER, purpose: 'Kraft halten, ohne die langen Einheiten zu stören.', steps: ['3 × 5 Sprünge', 'Kniebeuge oder Beinpresse', 'Rumänisches Kreuzheben, 2 Sätze', 'Wadenheben schwer', brems, 'Rumpf'] });
+      if (ph === 'Spitze' && !dl) put(4, 'swim', 'Schwimmen lang', cap, .74, { zone: 'gleichmäßig', purpose: 'Distanzsicherheit, möglichst einmal im Neo und Freiwasser.', steps: ['200 m locker', `${2 + block} × 800 m gleichmäßig`, 'ausschwimmen'] });
+      if (ph === 'Tapering') put(4, 'swim', 'Schwimmen kurz', i === 24 ? 40 : 30, .74, { mod: 8, zone: 'locker mit Renntempo', purpose: 'Häufigkeit halten, Umfang senken.', steps: ['300 m locker', '8 × 50 m Renntempo', 'ausschwimmen'] });
+      /* Wochenende */
+      let rest = H * 60 - wk.reduce((s, x) => s + x.min, 0);
+      const recent = longs.slice(-4), lim = recent.length ? Math.max(...recent, Math.max(...recent) * 1.1, Math.max(...recent) + 5) : 1e3;
+      const lr = Math.floor(Math.min(LR[i] * H / HOURS[i], rest * .58, lim) * (bergtag ? .92 : 1) / 5) * 5; /* Bergtag kürzer, weil Bergablaufen mechanisch mehr belastet */ longs.push(Math.max(lr, dr));
+      rest -= lr;
+      const swimSun = !dl && ((ph === 'Grundlage' && i >= 4) || ph === 'Aufbau') && rest > 110 ? 45 : 0;
+      const brick = !dl && rest > 200 ? (ph === 'Aufbau' ? 20 + block * 5 : ph === 'Spitze' ? 40 : 0) : i === 24 ? 20 : 0;
+      rest -= swimSun + brick;
+      const bcap = i === 22 ? 240 : dl ? 90 + i * 5 : ph === 'Grundlage' ? 210 : ph === 'Aufbau' ? 285 : ph === 'Spitze' ? 330 : i === 24 ? 210 : 150;
+      const late = !dl && ph === 'Aufbau' && i >= 16 ? 10 : !dl && ph === 'Spitze' ? 20 : 0, g = i < 8 ? 40 : i < 12 ? 50 : i < 16 ? 60 : i < 20 ? 70 : 80;
+      const lb = Math.min(rest, bcap), extra = dl || ph === 'Tapering' ? 0 : rest - lb;
+      put(5, 'bike', late === 20 ? 'Lange Radfahrt, Rennsimulation' : 'Lange Radfahrt', lb, late === 20 ? .69 : late ? .66 : .64, { key: true, sfx: 'L', mod: late * 3, fuel: lb >= 90 ? g : 0, zone: watts(.56, .72), purpose: late ? 'Renntempo erst in der letzten Hälfte: trainiert, unter Ermüdung stabil zu bleiben.' : 'Aerobe Grundlage, Verpflegung üben.', steps: [late ? 'erste Hälfte locker' : 'gleichmäßig locker, Spitzen am Berg vermeiden', late ? `danach 3 × ${late} min bei ${watts(.7, .78)}, 10 min locker` : 'Trittfrequenz variieren', lb >= 90 ? `Verpflegung: ${g} g Kohlenhydrate je Stunde` : 'Wasser genügt'] });
+      put(5, 'run', 'Koppellauf', brick, .74, { sfx: 'B', mod: Math.max(0, brick - 10), zone: 'geplantes Marathontempo, erste 5 min bremsen', purpose: 'Umstieg von Rad auf Lauf gewöhnen.', steps: ['direkt nach dem Rad', 'locker anlaufen, dann Renntempo'] });
+      const tr = ph === 'Grundlage' || ph === 'Aufbau', dn = lr < 60 ? 0 : bergtag ? [8, 10, 12, 15, 15][i >> 2] : flat ? Math.min(DOWN[i], 6) : DOWN[i];
+      put(6, 'run', bergtag ? 'Bergtag, langer Traillauf' : tr ? 'Langer Traillauf' : 'Langer Lauf', lr, .7, { key: true, trail: tr, bergtag, down: dn, sfx: 'L', fuel: lr >= 90 ? Math.min(60, g) : 0, zone: tr ? 'Zone 2 nach Puls, Pace ignorieren' : 'Zone 2, Puls statt Pace', purpose: bergtag ? 'Einmal im Monat echte Höhenmeter. Ein Bergab-Reiz alle drei bis vier Wochen hält den Muskelschutz wahrscheinlich aufrecht.' : ph === 'Spitze' ? 'Ermüdungsresistenz auf festem Untergrund wie im Rennen.' : dn ? 'Ausdauer plus dosiertes Bergablaufen, damit die Oberschenkel Bremsarbeit vertragen.' : 'Ausdauer im Gelände, heute ohne Bergab-Reiz.', steps: ['locker beginnen', tr ? 'steile Anstiege gehen, sobald der Puls die Zone verlässt' : 'gleichmäßig nach Puls', dn ? (flat && !bergtag ? `${dn * 2} × etwa 30 s an Rampe, Damm oder Brücke zügig bergab, kurze schnelle Schritte` : `insgesamt ${dn} min zügig bergab, −8 bis −15 %, kurze schnelle Schritte, auf mehrere Abschnitte verteilt`) : 'bergab bewusst locker', ...(bergtag ? ['Ausflug in hügeliges Gelände, 300–600 Höhenmeter genügen', 'klappt der Ausflug nicht: verschieben oder 12 × 30 s Rampe bergab'] : []), lr >= 90 ? `Verpflegung: ${Math.min(60, g)} g Kohlenhydrate je Stunde` : 'Wasser genügt'] });
+      put(6, 'swim', 'Schwimmen Ausdauer', swimSun, .72, { zone: 'ruhig', purpose: 'Zweiter Schwimmreiz, der gelenkschonend Umfang bringt.', steps: ['200 m locker', `${3 + block} × 400 m ruhig`, 'ausschwimmen'] });
+      put(6, 'bike', 'Rad locker', extra >= 20 ? extra : 0, .6, { sfx: 'E', zone: watts(.56, .66), purpose: 'Umfang mit wenig Stoßbelastung.', steps: ['flach und locker'] });
+    }
+    wk.forEach(s => { s.phase = ph; s.plannedDate = s.date; });
+    weeks.push({ i, n: i + 1, start: mon, phase: ph, deload: dl, min: wk.reduce((s, x) => s + x.min, 0) });
+    sessions.push(...wk.filter(s => s.date >= start));
+  }
+  return { weeks, sessions };
+}
+
+/* ---------- FIT ---------- */
+const FIT_EPOCH = 631065600;
+const BT = { 0: [1, 'getUint8', 255], 1: [1, 'getInt8', 127], 2: [1, 'getUint8', 255], 0x83: [2, 'getInt16', 32767], 0x84: [2, 'getUint16', 65535], 0x85: [4, 'getInt32', 2147483647], 0x86: [4, 'getUint32', 4294967295], 0x88: [4, 'getFloat32', null], 0x89: [8, 'getFloat64', null], 0x0a: [1, 'getUint8', 0], 0x8b: [2, 'getUint16', 0], 0x8c: [4, 'getUint32', 0], 0x0d: [1, 'getUint8', 255] };
+function parseFit(buf) {
+  const dv = new DataView(buf);
+  if (dv.byteLength < 14 || String.fromCharCode(dv.getUint8(8), dv.getUint8(9), dv.getUint8(10), dv.getUint8(11)) !== '.FIT') throw new Error('Keine gültige FIT-Datei');
+  let p = dv.getUint8(0); const end = Math.min(dv.byteLength, p + dv.getUint32(4, true));
+  const defs = {}, recs = [], sess = []; let lastTs = 0;
+  while (p < end) {
+    const h = dv.getUint8(p++); let local, cts = null;
+    if (h & 0x80) { local = (h >> 5) & 3; const o = h & 31; cts = lastTs + ((o - (lastTs & 31)) & 31); }
+    else if (h & 0x40) {
+      const le = dv.getUint8(p + 1) === 0, num = dv.getUint16(p + 2, le), nf = dv.getUint8(p + 4); p += 5;
+      const f = []; for (let k = 0; k < nf; k++, p += 3) f.push([dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2)]);
+      let dev = 0; if (h & 0x20) { const nd = dv.getUint8(p++); for (let k = 0; k < nd; k++, p += 3) dev += dv.getUint8(p + 1); }
+      defs[h & 15] = { le, num, f, dev }; continue;
+    } else local = h & 15;
+    const d = defs[local]; if (!d) throw new Error('FIT-Datei beschädigt');
+    const m = {};
+    for (const [id, size, type] of d.f) {
+      const b = BT[type]; if (b && size >= b[0]) { const v = dv[b[1]](p, d.le); if (v !== b[2] && Number.isFinite(v)) m[id] = v; }
+      p += size;
+    }
+    p += d.dev;
+    if (m[253] != null) lastTs = m[253]; else if (cts != null) { m[253] = cts; lastTs = cts; }
+    if (d.num === 20) {
+      const sp = m[73] != null ? m[73] : m[6], al = m[78] != null ? m[78] : m[2];
+      recs.push({ ts: m[253] + FIT_EPOCH, lat: m[0] != null ? m[0] * 180 / 2147483648 : null, lon: m[1] != null ? m[1] * 180 / 2147483648 : null, alt: al != null ? al / 5 - 500 : null, hr: m[3] != null ? m[3] : null, dist: m[5] != null ? m[5] / 100 : null, spd: sp != null ? sp / 1000 : null, pw: m[7] != null ? m[7] : null, cad: m[4] != null ? m[4] + (m[53] || 0) / 128 : null });
+    } else if (d.num === 18) sess.push(m);
+  }
+  if (!sess.length && !recs.length) throw new Error('Die FIT-Datei enthält keine Aktivität');
+  const out = [];
+  for (const s of sess.length ? sess : [{}]) {
+    const t0 = s[2] != null ? s[2] + FIT_EPOCH : recs[0].ts, el = s[7] != null ? s[7] / 1000 : null;
+    const sport = fitSport(s[5], s[6]); if (!sport) continue;
+    const rs = sess.length > 1 && el ? recs.filter(r => r.ts >= t0 && r.ts <= t0 + el) : recs;
+    out.push(makeActivity(rs, { t0, sport, trail: s[6] === 3, tm: s[8] != null ? s[8] / 1000 : null, dist: s[9] != null ? s[9] / 100 : null, kcal: s[11], hr: s[16], hrMax: s[17], asc: s[22], pw: s[20], src: 'FIT-Datei' }));
+  }
+  if (!out.length) throw new Error('Keine unterstützte Sportart in der Datei');
+  return out;
+}
+function fitSport(s, sub) {
+  if (s === 3) return null;
+  if (s === 1) return 'run'; if (s === 2 || s === 21) return 'bike'; if (s === 5) return 'swim';
+  if (s === 10 || s === 4 && sub === 20) return 'strength';
+  return 'other';
+}
+
+/* ---------- TCX / GPX ---------- */
+function hav(a, b, c, d) { const R = 6371000, k = Math.PI / 180, x = Math.sin((c - a) * k / 2) ** 2 + Math.cos(a * k) * Math.cos(c * k) * Math.sin((d - b) * k / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(x)); }
+function txt(el, n) { const e = el.getElementsByTagNameNS('*', n)[0]; return e ? e.textContent.trim() : null; }
+const num = v => { const n = parseFloat(v); return v == null || !Number.isFinite(n) ? null : n; };
+function parseXml(text, kind) {
+  const x = new DOMParser().parseFromString(text, 'application/xml');
+  if (x.getElementsByTagName('parsererror').length) throw new Error('Datei ist nicht lesbar');
+  const guess = s => /run|lauf|trail|hik/i.test(s) ? 'run' : /bik|cycl|rad|ride/i.test(s) ? 'bike' : /swim|schwimm/i.test(s) ? 'swim' : 'other';
+  const pts = (list, gpx) => {
+    let dist = 0, prev = null;
+    return [...list].map(e => {
+      const r = { ts: Date.parse(txt(e, gpx ? 'time' : 'Time')) / 1000, hr: null, dist: null, spd: null, pw: null };
+      if (gpx) { r.lat = num(e.getAttribute('lat')); r.lon = num(e.getAttribute('lon')); r.alt = num(txt(e, 'ele')); r.hr = num(txt(e, 'hr')); r.pw = num(txt(e, 'power')); }
+      else { r.lat = num(txt(e, 'LatitudeDegrees')); r.lon = num(txt(e, 'LongitudeDegrees')); r.alt = num(txt(e, 'AltitudeMeters')); const hb = e.getElementsByTagNameNS('*', 'HeartRateBpm')[0]; r.hr = hb ? num(txt(hb, 'Value')) : null; r.dist = num(txt(e, 'DistanceMeters')); r.pw = num(txt(e, 'Watts')); }
+      if (r.dist == null) { if (prev && r.lat != null && prev.lat != null) dist += hav(prev.lat, prev.lon, r.lat, r.lon); if (r.lat != null) { r.dist = dist; prev = r; } }
+      return r;
+    }).filter(r => Number.isFinite(r.ts));
+  };
+  const out = [];
+  if (kind === 'gpx') for (const t of x.getElementsByTagNameNS('*', 'trk')) { const r = pts(t.getElementsByTagNameNS('*', 'trkpt'), true); if (r.length > 1) out.push(makeActivity(r, { t0: r[0].ts, sport: guess((txt(t, 'type') || '') + ' ' + (txt(t, 'name') || '')), trail: /trail/i.test(txt(t, 'type') || ''), src: 'GPX-Datei' })); }
+  else for (const a of x.getElementsByTagNameNS('*', 'Activity')) {
+    const r = pts(a.getElementsByTagNameNS('*', 'Trackpoint'), false); let tm = 0, kc = 0;
+    for (const l of a.getElementsByTagNameNS('*', 'Lap')) { tm += num(txt(l, 'TotalTimeSeconds')) || 0; kc += num(txt(l, 'Calories')) || 0; }
+    if (r.length > 1) out.push(makeActivity(r, { t0: r[0].ts, sport: guess(a.getAttribute('Sport') || ''), tm: tm || null, kcal: kc || null, src: 'TCX-Datei' }));
+  }
+  if (!out.length) throw new Error('Keine Aktivität mit Zeitstempeln gefunden');
+  return out;
+}
+
+/* ---------- Garmin-Listenexport (CSV) ---------- */
+function csvRows(t) {
+  const rows = []; let row = [], c = '', q = false; const sep = (t.split('\n')[0].match(/;/g) || []).length > 3 ? ';' : ',';
+  for (let i = 0; i < t.length; i++) { const ch = t[i]; if (q) { if (ch === '"') { if (t[i + 1] === '"') { c += '"'; i++; } else q = false; } else c += ch; } else if (ch === '"') q = true; else if (ch === sep) { row.push(c); c = ''; } else if (ch === '\n') { row.push(c.replace(/\r$/, '')); rows.push(row); row = []; c = ''; } else c += ch; }
+  if (c || row.length) { row.push(c); rows.push(row); } return rows;
+}
+function csvNum(s, dist) { if (!s || /^-+$/.test(s.trim())) return null; s = s.trim(); if (/,\d{1,2}$/.test(s) || dist && /^\d+,\d+$/.test(s) && !/,\d{3}$/.test(s)) s = s.replace(/\./g, '').replace(',', '.'); else if (/^\d{1,3}(\.\d{3})+$/.test(s) && !dist) s = s.replace(/\./g, ''); else s = s.replace(/,/g, ''); return num(s); }
+const hms = s => { if (!s || !/\d:\d/.test(s)) return null; return s.trim().replace(',', '.').split(':').reduce((a, b) => a * 60 + parseFloat(b), 0); };
+function parseCsv(text) {
+  const rows = csvRows(text.replace(/^\uFEFF/, '')), h = rows[0].map(x => x.trim().toLowerCase());
+  const c = (...re) => { for (const r of re) { const i = h.findIndex(x => r.test(x)); if (i >= 0) return i; } return -1; };
+  const I = { type: c(/aktivitätstyp|activity type/), date: c(/^datum|^date/), title: c(/titel|title/), dist: c(/^distan/), time: c(/^zeit$|^time$/, /bewegungszeit|moving time/), hr: c(/(ø|avg|durchschn).*(herz|hr)/), max: c(/max.*(herz|hr)/), kcal: c(/kalorien|calories/), asc: c(/anstieg gesamt|total ascent|gesamtaufstieg/), np: c(/normalized power|\(np/) };
+  if (I.type < 0 || I.date < 0 || I.time < 0) throw new Error('Spalten nicht erkannt. Erwartet: Aktivitätenliste aus Garmin Connect');
+  const out = [];
+  for (const r of rows.slice(1)) {
+    if (r.length < 4) continue;
+    const m = r[I.date].match(/(\d{4})-(\d\d)-(\d\d)[ T]+(\d\d):(\d\d)(?::(\d\d))?/), tm = hms(r[I.time]); if (!m || !tm) continue;
+    const t0 = new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) / 1000, ty = r[I.type];
+    const sport = /multi|triath/i.test(ty) ? null : /lauf|run|trail/i.test(ty) ? 'run' : /rad|cycl|bik|ride/i.test(ty) ? 'bike' : /schwimm|swim/i.test(ty) ? 'swim' : /kraft|strength/i.test(ty) ? 'strength' : 'other';
+    if (!sport) continue;
+    let d = csvNum(r[I.dist], true); if (sport === 'swim') { const m2 = csvNum(r[I.dist]); d = m2 != null && m2 >= 100 ? m2 : d != null ? d * 1000 : null; } else if (d != null) d *= 1000;
+    const g = k => I[k] >= 0 ? csvNum(r[I[k]]) : null;
+    out.push(makeActivity([], { t0, sport, trail: /trail/i.test(ty), title: I.title >= 0 ? r[I.title] : '', tm, dist: d || null, hr: g('hr'), hrMax: g('max'), kcal: g('kcal'), asc: g('asc'), np: g('np'), src: 'Garmin-CSV' }));
+  }
+  if (!out.length) throw new Error('Keine Aktivitäten in der CSV gefunden');
+  return out;
+}
+
+/* ---------- Aktivität aus Rohdaten ---------- */
+const HIDE = 500; /* Meter um Start und Ziel ohne Koordinaten */
+function makeActivity(recs, m) {
+  recs = recs.filter(r => Number.isFinite(r.ts)).sort((a, b) => a.ts - b.ts);
+  const act = { id: 'a' + Math.round(m.t0) + m.sport, date: iso(new Date(m.t0 * 1000)), t0: Math.round(m.t0), sport: m.sport, trail: !!m.trail, title: m.title || '', src: m.src };
+  const hist = {}, per = [], splits = []; let mov = 0, asc = 0, lastAlt = null, e1 = [0, 0, 0], total = 0;
+  const step = m.sport === 'bike' ? 5000 : 1000; let sT = 0, sHr = 0, sHrT = 0, sAlt = null, sAsc = 0, next = step, d0 = null, lastD = 0;
+  const A = [];
+  for (let i = 1; i < recs.length; i++) {
+    const a = recs[i - 1], b = recs[i], raw = b.ts - a.ts; if (raw <= 0) continue; const dt = raw > 30 ? 0 : raw;
+    mov += dt; if (b.hr) hist[b.hr] = (hist[b.hr] || 0) + dt;
+    if (b.dist != null) { if (d0 == null) d0 = a.dist != null ? a.dist : b.dist; }
+    const D = b.dist != null ? b.dist - d0 : lastD, dd = Math.max(0, D - lastD);
+    const v = b.spd != null ? b.spd : dt ? dd / dt : 0;
+    if (b.alt != null) { if (lastAlt == null) lastAlt = b.alt; else if (Math.abs(b.alt - lastAlt) >= 3) { if (b.alt > lastAlt) { asc += b.alt - lastAlt; sAsc += b.alt - lastAlt; } lastAlt = b.alt; } }
+    if (b.pw != null) for (let k = 0; k < dt; k++) per.push(b.pw);
+    A.push({ t: mov, d: D, dt, dd, hr: b.hr, v, alt: b.alt, pw: b.pw, lat: b.lat, lon: b.lon, cad: b.cad });
+    sT += dt; if (b.hr) { sHr += b.hr * dt; sHrT += dt; }
+    if (D >= next) { splits.push({ t: Math.round(sT), hr: sHrT ? Math.round(sHr / sHrT) : null, asc: Math.round(sAsc), m: step }); sT = sHr = sHrT = sAsc = 0; next += step; if (D >= next) next = Math.floor(D / step) * step + step; }
+    lastD = Math.max(lastD, D); total = lastD;
+  }
+  if (splits.length && total - (next - step) > step * .2) splits.push({ t: Math.round(sT), hr: sHrT ? Math.round(sHr / sHrT) : null, asc: Math.round(sAsc), m: Math.round(total - (next - step)) });
+  act.min = Math.round((m.tm || mov) / 6) / 10; act.dist = m.dist != null ? Math.round(m.dist) : total ? Math.round(total) : null;
+  const hs = Object.entries(hist), ht = hs.reduce((s, x) => s + x[1], 0);
+  act.hr = m.hr || (ht ? Math.round(hs.reduce((s, x) => s + x[0] * x[1], 0) / ht) : null);
+  act.hrMax = m.hrMax || (hs.length ? Math.max(...hs.map(x => +x[0])) : null);
+  act.asc = m.asc != null ? Math.round(m.asc) : lastAlt != null ? Math.round(asc) : null;
+  act.kcal = m.kcal || null;
+  if (hs.length) act.hist = Object.fromEntries(hs.map(x => [x[0], Math.round(x[1])]));
+  if (splits.length) act.splits = splits;
+  if (per.length > 60) { act.pw = Math.round(mean(per)); let s = 0, q = 0, n = 0; for (let i = 0; i < per.length; i++) { s += per[i]; if (i >= 30) s -= per[i - 30]; if (i >= 29) { q += (s / 30) ** 4; n++; } } act.np = Math.round((q / n) ** .25); }
+  else { act.pw = m.pw || null; act.np = m.np || null; }
+  if (mov >= 2400 && ht > mov * .8 && (m.sport === 'run' || m.sport === 'bike')) {
+    const usePw = m.sport === 'bike' && per.length > mov * .8, half = [[0, 0, 0], [0, 0, 0]];
+    for (const x of A) if (x.hr && x.dt) { const h = half[x.t <= mov / 2 ? 0 : 1]; h[0] += usePw ? (x.pw || 0) * x.dt : x.dd; h[1] += x.hr * x.dt; h[2] += x.dt; }
+    const e = half.map(h => h[0] / h[1]); if (e[0] > 0) { act.drift = Math.round((e[0] - e[1]) / e[0] * 1000) / 10; act.driftBy = usePw ? 'Leistung' : 'Tempo'; }
+  }
+  if (m.sport === 'run' && A.length > 20 && total > 500) {
+    const C = g => { g = clamp(g, -.45, .45); return 155.4 * g ** 5 - 30.4 * g ** 4 - 43.3 * g ** 3 + 46.3 * g ** 2 + 19.5 * g + 3.6; };
+    let a = null, t = 0, desc = 0, dh = 0, up = 0, eq = 0, seg = 0;
+    for (const x of A) { if (x.alt == null) continue; if (!a) { a = x; t = 0; continue; } t += x.dt; const L = x.d - a.d; if (L < 60) continue; const h = x.alt - a.alt, g = h / L; if (h < -1) desc -= h; if (g <= -.05) dh += t; if (g >= .05) up += t; eq += L * C(g) / 3.6; seg += L; a = x; t = 0; }
+    if (seg > total * .8) { act.desc = Math.round(desc); act.dh = Math.round(dh / 6) / 10; act.up = Math.round(up / 6) / 10; act.eq = Math.round(eq / seg * total); if (act.asc / (total / 1000) > 20) { delete act.drift; delete act.driftBy; } /* Höhenprofil verfälscht die Drift */ }
+  }
+  /* Running Impact: Strecke nach Tempo (Stufen zu 0,2 m/s), schon mit dem Steigungsfaktor gewichtet. Das Tempo wird erst bei der Anzeige bewertet. */
+  if (m.sport === 'run' && A.length > 20 && total > 300) {
+    const b = {}; let a = A[0], t = 0, w = 0, dk = 0, uk = 0, cs = 0, ct = 0;
+    for (const x of A) { t += x.dt; if (x.cad > 60) { cs += x.cad * x.dt; ct += x.dt; } const L = x.d - a.d; if (L < 60 || !t) continue; const g = x.alt != null && a.alt != null ? (x.alt - a.alt) / L : 0, v = L / t, km = L / 1000; if (v < 1.8) w += km; else { const q = (Math.round(v * 5) / 5).toFixed(1); b[q] = (b[q] || 0) + km * gradeF(g); if (g <= -.03) dk += km; if (g >= .03) uk += km; } a = x; t = 0; }
+    const R = x => Math.round(x * 100) / 100; act.imp = { w: R(w), b: Object.fromEntries(Object.entries(b).map(x => [x[0], R(x[1])])), dk: R(dk), uk: R(uk) }; if (ct > 300) act.cad = Math.round(cs / ct * 2);
+  }
+  let stream = null;
+  if (A.length > 20) {
+    const n = Math.min(300, A.length), k = A.length / n; stream = { t: [], hr: [], v: [], alt: [], pw: [], lat: [], lon: [] };
+    const fx = recs.filter(r => r.lat != null), f = fx[0], l = fx[fx.length - 1];
+    for (let i = 0; i < n; i++) {
+      const s = A.slice(Math.floor(i * k), Math.max(Math.floor(i * k) + 1, Math.floor((i + 1) * k))), g = key => { const z = s.map(x => x[key]).filter(x => x != null); return z.length ? mean(z) : null; };
+      const T = s.reduce((q, x) => q + x.dt, 0), z = s[Math.floor(s.length / 2)], r = (x, q) => x == null ? null : Math.round(x * q) / q;
+      stream.t.push(Math.round(z.t)); stream.hr.push(r(g('hr'), 1)); stream.v.push(T ? r(s.reduce((q, x) => q + x.dd, 0) / T, 100) : 0); stream.alt.push(r(g('alt'), 1)); stream.pw.push(r(g('pw'), 1));
+      const ok = z.lat != null && hav(f.lat, f.lon, z.lat, z.lon) > HIDE && hav(l.lat, l.lon, z.lat, z.lon) > HIDE;
+      stream.lat.push(ok ? r(z.lat, 1e5) : null); stream.lon.push(ok ? r(z.lon, 1e5) : null);
+    }
+    for (const key of Object.keys(stream)) if (stream[key].every(x => x == null)) delete stream[key];
+  }
+  return { act, stream };
+}
+
+/* ---------- Running Impact ----------
+   Einheit: Kilometer, die ein lockerer flacher Lauf für dieselbe Belastung bräuchte. Eigene Schätzung.
+   Gehen zählt halb und schnelles Bergab bis zum Dreifachen (Größenordnung von Garmin), Rest siehe Formel. */
+const gradeF = g => g <= -.03 ? 1 + 8 * Math.min(.2, -g) : g >= .03 ? 1 - 1.5 * Math.min(.2, g) : 1; /* bergauf weniger Aufprall, bei 10° rund 0,74 */
+const easyV = p => { const s = p && p.easyPace && hms(String(p.easyPace)); return s >= 180 && s <= 600 ? 1000 / s : 1000 / 345; };
+const speedF = (v, p) => 1 + .8 * clamp(v / easyV(p) - 1, 0, 1);
+function impact(a, p) {
+  if (a.sport !== 'run') return null;
+  if (a.imp) return { v: a.imp.w * .5 + Object.entries(a.imp.b).reduce((s, x) => s + x[1] * Math.min(3, speedF(+x[0], p)), 0), full: true };
+  if (!a.dist) return null; const v = a.dist / a.min / 60; return { v: a.dist / 1000 * (v < 1.8 ? .5 : speedF(v, p)) * (a.trail ? 1.2 : 1), full: false };
+}
+function planImpact(s, p) { if (s.sport !== 'run') return null; const k = easyV(p) * 60 / 1000, dn = s.down || 0, hard = Math.min(s.mod + s.high, s.min - dn), rest = s.min - dn - hard; return k * (rest * (s.trail ? 1.05 : 1) + hard * 1.2 * 1.16 + dn * 1.25 * 2); }
+/* Übersicht: 7 Tage, übliche Woche, größte Einzelbelastung der 30 Tage davor */
+function impactState(acts, p, today) {
+  const r = acts.filter(a => a.sport === 'run' && a.date <= today).map(a => ({ a, i: impact(a, p) })).filter(x => x.i), sum = (f, t) => r.filter(x => { const n = diff(x.a.date, today); return n >= f && n < t; }).reduce((s, x) => s + x.i.v, 0), first = r.length ? r[r.length - 1].a.date : null, span = first ? diff(first, today) + 1 : 0;
+  return { list: r, week: sum(0, 7), usual: span >= 28 ? sum(7, 35) / Math.min(4, (span - 7) / 7) : null, span };
+}
+/* Cardio Load: nur Puls und Dauer, für jede Sportart. 100 = eine Stunde am Schwellenpuls */
+function cardio(a, p) {
+  if (!p.lthr || !a.hist && !a.hr) return null;
+  return (a.hist ? Object.entries(a.hist).reduce((s, x) => s + x[1] / 3600 * (x[0] / p.lthr) ** 2, 0) : a.min / 60 * (a.hr / p.lthr) ** 2) * 100;
+}
+function cardioState(acts, p, today) {
+  const l = acts.filter(a => a.date <= today && diff(a.date, today) < 56).map(a => ({ a, v: cardio(a, p) })), ok = l.filter(x => x.v != null), sum = (f, t) => ok.filter(x => { const n = diff(x.a.date, today); return n >= f && n < t; }).reduce((s, x) => s + x.v, 0), span = ok.length ? diff(ok[ok.length - 1].a.date, today) + 1 : 0;
+  return { list: ok, week: sum(0, 7), usual: span >= 28 ? sum(7, 35) / Math.min(4, (span - 7) / 7) : null, span, miss: l.filter(x => x.v == null && diff(x.a.date, today) < 7).length };
+}
+function impactSpike(a, acts, p) {
+  const i = impact(a, p); if (!i) return null; const old = acts.filter(b => b.id !== a.id && b.sport === 'run' && b.t0 < a.t0 && diff(b.date, a.date) <= 30).map(b => impact(b, p)).filter(Boolean).map(x => x.v);
+  return old.length ? { max: Math.max(...old), pct: (i.v / Math.max(...old) - 1) * 100 } : null;
+}
+
+/* ---------- Belastung ---------- */
+function load(a, p) {
+  const h = a.min / 60, R = Math.round;
+  if (a.sport === 'bike' && a.np && p.ftp) return { v: R(h * (a.np / p.ftp) ** 2 * 100), k: 'berechnet', s: 'Leistungsdaten und FTP aus deinem Profil', f: `Stunden × (NP ÷ FTP)² × 100 = ${h.toFixed(2)} × (${a.np} ÷ ${p.ftp})² × 100` };
+  if ((a.sport === 'run' || a.sport === 'bike') && p.lthr && (a.hist || a.hr)) {
+    const v = a.hist ? Object.entries(a.hist).reduce((s, x) => s + x[1] / 3600 * (x[0] / p.lthr) ** 2, 0) * 100 : h * (a.hr / p.lthr) ** 2 * 100;
+    return { v: R(v), k: 'berechnet', s: 'Pulsdaten und Schwellenpuls aus deinem Profil', f: 'Summe aus Zeit × (Puls ÷ Schwellenpuls)² × 100. Vereinfachte Pulsvariante, weicht vom Garmin-Wert ab.' };
+  }
+  if (a.rpe) return { v: R(h * (.5 + a.rpe * .05) ** 2 * 100), k: 'geschätzt', s: 'Dein Anstrengungswert ' + a.rpe + ' von 10', f: 'Stunden × (0,5 + 0,05 × Anstrengung)² × 100. Eigene Faustformel.' };
+  return null;
+}
+function fitness(acts, p, today) {
+  const by = {}; let first = null, miss = 0;
+  for (const a of acts) { if (a.date > today) continue; const l = load(a, p); if (!l) { if (diff(a.date, today) < 42) miss++; continue; } by[a.date] = (by[a.date] || 0) + l.v; if (!first || a.date < first) first = a.date; }
+  if (!first) return { span: 0, miss };
+  let c = 0, t = 0, tsb = 0; const span = diff(first, today) + 1, days = [];
+  for (let i = 0, d = first; i < span; i++, d = add(d, 1)) { tsb = c - t; const x = by[d] || 0; c += (x - c) / 42; t += (x - t) / 7; days.push({ d, x, c, t, tsb }); }
+  const sum = n => days.slice(-n).reduce((s, x) => s + x.x, 0);
+  return { span, miss, ctl: c, atl: t, tsb, days, ratio: span >= 28 && sum(28) ? sum(7) / (sum(28) / 4) : null };
+}
+
+/* ---------- Erholung ---------- */
+function baseline(days, date, key) {
+  const v = []; for (let i = 1; i <= 28; i++) { const d = days[add(date, -i)]; if (d && d[key] != null) v.push(d[key]); }
+  if (v.length < 7) return { n: v.length, m: null };
+  const m = mean(v); return { n: v.length, m, sd: Math.sqrt(mean(v.map(x => (x - m) ** 2))) };
+}
+function recovery(days, date, need) {
+  const d = days[date] || {}, H = baseline(days, date, 'hrv'), R = baseline(days, date, 'rhr'), parts = [];
+  if (d.hrv != null && H.m) parts.push([.4, clamp(70 + 20 * (d.hrv - H.m) / Math.max(H.sd, H.m * .04), 0, 100)]);
+  if (d.rhr != null && R.m) parts.push([.25, clamp(70 - 20 * (d.rhr - R.m) / Math.max(R.sd, 1.5), 0, 100)]);
+  if (d.sleep != null) parts.push([.35, clamp(d.sleep / need * 100, 0, 100)]);
+  let debt = 0, nights = 0; for (let i = 0; i < 7; i++) { const x = days[add(date, -i)]; if (x && x.sleep != null) { debt += need - x.sleep; nights++; } }
+  const w = parts.reduce((s, x) => s + x[0], 0);
+  return { score: parts.length >= 2 ? Math.round(parts.reduce((s, x) => s + x[0] * x[1], 0) / w) : null, parts: parts.length, H, R, debt: nights ? Math.max(0, debt) : null, nights };
+}
+
+/* HRV-Trend: Mittel der letzten 7 Tage gegen die 28 Tage davor, Grenze eine halbe Standardabweichung */
+function hrvTrend(days, date) {
+  const g = (a, b) => { const v = []; for (let i = a; i < b; i++) { const d = days[add(date, -i)]; if (d && d.hrv != null) v.push(d.hrv); } return v; };
+  const w = g(0, 7), b = g(7, 35); if (w.length < 4 || b.length < 14) return { ok: false, n: w.length, nb: b.length };
+  const m = mean(b), sd = Math.sqrt(mean(b.map(x => (x - m) ** 2))), wk = mean(w);
+  return { ok: true, wk, m, lim: m - .5 * sd, low: wk < m - .5 * sd };
+}
+const longestRun = (acts, date, key, skip) => { const v = acts.filter(a => a.sport === 'run' && a.id !== skip && a[key] && a.date <= date && diff(a.date, date) <= 30).map(a => a[key]); return v.length ? Math.max(...v) : null; };
+
+/* ---------- Ernährung ---------- */
+const MET = { run: 9.8, bike: 7.5, swim: 7, strength: 4, other: 5, race: 9 };
+function burn(sport, min, kg) { return (MET[sport] - 1) * kg * min / 60; }
+function targets(p, items) {
+  if (!p.weight || !p.height || !p.age) return null;
+  const bmr = 10 * p.weight + 6.25 * p.height - 5 * p.age + (p.sex === 'w' ? -161 : 5), base = bmr * 1.4;
+  const tr = items.reduce((s, x) => s + (x.kcal || burn(x.sport, x.min, p.weight)), 0), min = items.reduce((s, x) => s + x.min, 0), kcal = base + tr;
+  const prot = 1.6 * p.weight, band = min < 30 ? [3, 5] : min <= 75 ? [5, 7] : min <= 240 ? [6, 10] : [8, 12];
+  const carb = clamp((kcal * .72 - prot * 4) / 4, band[0] * p.weight, band[1] * p.weight), fat = Math.max(.8 * p.weight, (kcal - prot * 4 - carb * 4) / 9);
+  const R = (x, n) => Math.round(x / n) * n;
+  return { bmr: Math.round(bmr), base: Math.round(base), tr: Math.round(tr), min, kcal: R(kcal, 10), p: R(prot, 1), c: R(carb, 5), f: R(fat, 1), band, water: R(p.weight * 30 + min / 60 * 500, 100) };
+}
+const fuelRate = min => min < 75 ? [0, 0] : min <= 150 ? [30, 60] : [60, 90];
+
+/* ---------- Zonen, Vergleich, Fazit ---------- */
+const ZB = [0, .85, .9, .95, 1, 9];
+const ZN = ['Z1 sehr locker', 'Z2 locker', 'Z3 zügig', 'Z4 Schwelle', 'Z5 hart'];
+function zones(a, p) { if (!a.hist || !p.lthr) return null; const z = [0, 0, 0, 0, 0]; for (const [b, s] of Object.entries(a.hist)) { const r = b / p.lthr; for (let i = 0; i < 5; i++) if (r >= ZB[i] && r < ZB[i + 1]) z[i] += s; } return z; }
+function similar(a, acts) {
+  return acts.filter(b => b.id !== a.id && b.sport === a.sport && !!b.trail === !!a.trail && b.t0 < a.t0 && (a.dist && b.dist ? Math.abs(b.dist / a.dist - 1) <= .2 : Math.abs(b.min / a.min - 1) <= .2)).sort((x, y) => y.t0 - x.t0).slice(0, 5);
+}
+const dec = (x, n = 1) => x.toFixed(n).replace('.', ',');
+function verdict(a, acts, p, planned) {
+  const F = [], S = [], V = [], z = zones(a, p), sim = similar(a, acts);
+  if (planned) { const q = a.min / planned.min; F.push(`${Math.round(a.min)} min bei ${planned.min} min geplant (${Math.round(q * 100)} %).`); if (q >= .9 && q <= 1.1) S.push('Dauer wie geplant getroffen.'); else if (q > 1.2) S.push('Deutlich länger als geplant. Die Folgetage nicht zusätzlich steigern.'); else if (q < .8) S.push('Kürzer als geplant. Nicht nachholen, sondern normal weitermachen.'); }
+  if (a.drift != null) { F.push(`Puls-Drift ${dec(a.drift)} % (${a.driftBy} je Herzschlag, zweite gegen erste Hälfte).`); if (Math.abs(a.drift) < 5) S.push('Drift unter 5 %: Das Tempo war für diese Dauer gut verträglich.'); else if (a.drift >= 5) { S.push('Drift über 5 %: In der zweiten Hälfte war mehr Puls für das gleiche Tempo nötig.'); V.push('Mögliche Ursachen sind Hitze, Trinkmenge, Höhenprofil oder ein zu schneller Beginn.'); } }
+  if (z) { const t = z.reduce((x, y) => x + y, 0), lo = (z[0] + z[1]) / t; F.push(`${Math.round(lo * 100)} % der Zeit in Zone 1 und 2.`); if (planned && planned.IF < .72) S.push(lo >= .75 ? 'Locker geblieben wie gedacht.' : 'Für eine lockere Einheit zu intensiv. Beim nächsten Mal früher bremsen.'); }
+  if (a.sport === 'run' && a.dist) { const L = longestRun(acts.filter(b => b.t0 < a.t0), a.date, 'dist', a.id); if (L) { const q = (a.dist / L - 1) * 100; if (q > 10) { F.push(`${Math.round(q)} % länger als dein längster Lauf der letzten 30 Tage (${dec(L / 1000)} km).`); S.push('Über der 10-%-Marke. In einer Studie mit 5205 Läufern war das mit mehr Überlastungsverletzungen verbunden. Nächsten langen Lauf nicht weiter steigern.'); } } }
+  if (planned && planned.ctrl && a.hist && p.lthr) { const e = Object.entries(a.hist), T = e.reduce((s, x) => s + x[1], 0), o = e.reduce((s, x) => s + (+x[0] > p.lthr ? x[1] : 0), 0), q = Math.round(o / T * 100); F.push(`${q} % der Zeit über dem Schwellenpuls.`); S.push(q > 10 ? 'Zu hart für eine kontrollierte Schwelleneinheit. Nächstes Mal die ersten Wiederholungen langsamer.' : 'Gut kontrolliert, genau darum geht es bei dieser Einheit.'); }
+  if (a.sport === 'run' && a.dist) { const sp = impactSpike(a, acts, p), i = impact(a, p); if (i && i.full && sp && sp.pct > 10 && i.v >= 6 && !F.some(x => /längster Lauf/.test(x))) { F.push(`Running Impact ${dec(i.v)} km, ${Math.round(sp.pct)} % über dem höchsten Einzelwert der letzten 30 Tage.`); S.push('Mechanisch deutlich fordernder als gewohnt. Plane die nächsten ein bis zwei Tage stoßarm, zum Beispiel Rad oder Schwimmen (Faustregel).'); } }
+  if (a.dh > 5) { const old = acts.filter(b => b.t0 < a.t0 && b.dh && diff(b.date, a.date) <= 30).map(b => b.dh), M = old.length ? Math.max(...old) : null; F.push(`${dec(a.dh, 0)} min bergab bei mindestens 5 % Gefälle, ${a.desc} m Abstieg.`); if (M == null) V.push('Erster erfasster Bergab-Reiz seit 30 Tagen: Muskelkater in den nächsten zwei Tagen wäre normal.'); else if (a.dh > M * 1.5 && a.dh > 10) S.push('Deutlich mehr Bergablaufen als zuletzt. Plane bis zum nächsten harten Lauf zwei bis drei lockere Tage ein (Faustregel).'); }
+  if (sim.length >= 2 && a.dist && a.hr) {
+    const ef = x => x.dist && x.hr ? (x.eq || x.dist) / x.min / x.hr : null, m = mean(sim.map(ef).filter(Boolean));
+    if (m) { const q = (ef(a) / m - 1) * 100; F.push(`Tempo je Herzschlag ${q >= 0 ? '+' : ''}${dec(q)} % gegenüber ${sim.length} ähnlichen Einheiten.`); if (q > 3) V.push('Das kann auf bessere Form hindeuten, aber auch auf kühleres Wetter oder eine flachere Strecke.'); if (q < -3) V.push('Müdigkeit, Hitze oder mehr Höhenmeter können den Unterschied erklären.'); }
+  }
+  if (!F.length) F.push('Zu wenige Messdaten für eine Auswertung.');
+  return { F, S, V, sim };
+}
+
+/* Geschätztes Maximum nach Epley: Gewicht × (1 + Wiederholungen ÷ 30) */
+const oneRm = (kg, reps) => reps === 1 ? kg : kg * (1 + reps / 30);
+
+root.Core = { oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
+})(typeof window !== 'undefined' ? window : globalThis);

@@ -53,7 +53,7 @@ Jeder Eintrag ist eine eigene Datei. Bei Konflikten gewinnt die neuere Fassung, 
 
 ## Dateien
 
-`core.js` Berechnungen und Datei-Import, `app.js` Oberfläche, `store.js` Tresor und Abgleich, `sw.js` Offline-Betrieb. Kein Build-Schritt. Zum Ausprobieren: `python3 -m http.server` und `http://localhost:8000` öffnen.
+`core.js` Berechnungen und Datei-Import, `body.js` Kraftübungen und Recovery, `app.js` Oberfläche, `store.js` Tresor und Abgleich, `sw.js` Offline-Betrieb. Kein Build-Schritt. Zum Ausprobieren: `python3 -m http.server` und `http://localhost:8000` öffnen.
 
 Schriften: Hanken Grotesk und JetBrains Mono. ZIP-Import: fflate. Lizenzen liegen neben den Dateien.
 

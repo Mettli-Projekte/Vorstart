@@ -56,3 +56,5 @@ Schriften: Hanken Grotesk und JetBrains Mono. ZIP-Import: fflate. Lizenzen liege
 Vorstart ist kein Medizinprodukt und ersetzt keine ärztliche Beratung.
 
 Garmin-Originale werden nach dem Einlesen nicht gelöscht, sondern verschlüsselt nach `garmin/archiv/` im Datenspeicher verschoben. Daraus lässt sich alles neu auswerten.
+
+`lex.js` ist das Lexikon: zu jedem Garmin-Wert, was er ist, was er bedeutet, was gut oder schlecht ist, was üblich ist und woher die Angabe stammt. Unbekannte Felder werden angezeigt und als unbekannt gekennzeichnet.

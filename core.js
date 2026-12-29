@@ -125,7 +125,7 @@ function* fitMsgs(buf) {
   const dv = new DataView(buf);
   if (dv.byteLength < 14 || String.fromCharCode(dv.getUint8(8), dv.getUint8(9), dv.getUint8(10), dv.getUint8(11)) !== '.FIT') throw new Error('Keine gültige FIT-Datei');
   let p = dv.getUint8(0); const end = Math.min(dv.byteLength, p + dv.getUint32(4, true)), defs = {}, dname = {}; let lastTs = 0;
-  const rd = (q, size, type, le) => { if (type === 7) { let t = ''; const u = new Uint8Array(buf, q, size), z = u.indexOf(0); t = new TextDecoder().decode(z < 0 ? u : u.subarray(0, z)); return t ? [t] : []; } const b = BT[type]; if (!b || size < b[0]) return []; const l = []; for (let k = 0; k + b[0] <= size; k += b[0]) { const v = dv[b[1]](q + k, le); l.push(v !== b[2] && Number.isFinite(v) ? v : null); } return l; };
+  const rd = (q, size, type, le) => { if (type === 7) { let t = ''; const u = new Uint8Array(buf, q, size), z = u.indexOf(0); t = new TextDecoder().decode(z < 0 ? u : u.subarray(0, z)); return t ? [t] : []; } if (type === 0x8e || type === 0x8f || type === 0x90) { const l = []; for (let k = 0; k + 8 <= size; k += 8) { const v = type === 0x8e ? dv.getBigInt64(q + k, le) : dv.getBigUint64(q + k, le); l.push(v === (type === 0x8e ? 0x7fffffffffffffffn : type === 0x90 ? 0n : 0xffffffffffffffffn) ? null : Number(v)); } return l; } const b = BT[type]; if (!b || size < b[0]) return []; const l = []; for (let k = 0; k + b[0] <= size; k += b[0]) { const v = dv[b[1]](q + k, le); l.push(v !== b[2] && Number.isFinite(v) ? v : null); } return l; };
   while (p < end) {
     const h = dv.getUint8(p++); let local, cts = null;
     if (h & 0x80) { local = (h >> 5) & 3; const o = h & 31; cts = lastTs + ((o - (lastTs & 31)) & 31); }
@@ -138,8 +138,8 @@ function* fitMsgs(buf) {
     const d = defs[local]; if (!d) throw new Error('FIT-Datei beschädigt');
     const m = {};
     for (const [id, size, type] of d.f) { const l = rd(p, size, type, d.le), v = l.find(x => x != null); if (v != null) { if (typeof v === 'number' && l[0] != null) m[id] = l[0]; if (l.length > 1 || typeof v === 'string') (m._ ||= {})[id] = typeof v === 'string' ? v : l; } p += size; }
-    for (const [id, size, di] of d.dev) { const f = dname[di + '/' + id], l = f ? rd(p, size, f.t, d.le).filter(x => x != null) : []; if (l.length) (m.$ ||= {})[f.n + (f.u ? ' (' + f.u + ')' : '')] = typeof l[0] === 'number' ? l[0] / (f.s || 1) - (f.o || 0) : l[0]; p += size; }
-    if (d.num === 206 && m._ && m._[3]) dname[m[0] + '/' + m[1]] = { t: m[2], n: m._[3], u: m._[8], s: m[6], o: m[7] };
+    for (const [id, size, di] of d.dev) { const f = dname[di + '/' + id], l = f ? rd(p, size, f.t, d.le).filter(x => x != null) : []; l.forEach((v, j) => { (m.$ ||= {})[f.n + (f.x || '') + (j ? ' #' + (j + 1) : '') + (f.u ? ' (' + f.u + ')' : '')] = typeof v === 'number' ? v / (f.s || 1) - (f.o || 0) : v; }); p += size; }
+    if (d.num === 206 && m._ && m._[3]) { const id = m[0] + '/' + m[1], tw = Object.entries(dname).filter(([k, x]) => k !== id && x.n === m._[3] && x.u === m._[8]).length; dname[id] = { t: m[2], n: m._[3], u: m._[8], s: m[6], o: m[7], x: tw ? ' App ' + (tw + 1) : '' }; }
     if (m[253] != null) lastTs = m[253]; else if (cts != null) { m[253] = cts; lastTs = cts; }
     yield { num: d.num, m };
   }
@@ -158,14 +158,27 @@ function rrState(rr) {
   if (W.length < 5) return { n: W.length }; const x = W.map(w => w[1]), h = W.map(w => w[0]), mx = mean(x), mh = mean(h), sxx = x.reduce((q, v) => q + (v - mx) ** 2, 0), shh = h.reduce((q, v) => q + (v - mh) ** 2, 0), sxh = x.reduce((q, v, k) => q + (v - mx) * (h[k] - mh), 0), rc = sxh / Math.sqrt(sxx * shh || 1), b = sxh / (shh || 1), at = mh + (.75 - mx) / (b || 1), R = v => Math.round(v * 100) / 100;
   return { n: W.length, a: R(mx), r: R(rc), thr: W.length >= 12 && rc < -.7 && Math.min(...x) < .7 && Math.max(...x) > .85 && at > Math.min(...h) && at < Math.max(...h) ? Math.round(at) : null };
 }
+/* Werte, die jede Sekunde in der Datei stehen, aber von Garmin nicht dokumentiert sind (Zuordnung öffentlich geprüft, Quelle im Lexikon) */
+const UND = { 90: ['performance_condition', 1], 136: ['wrist_heart_rate (bpm)', 1], 137: ['potential_stamina (%)', 1], 138: ['available_stamina (%)', 1], 143: ['body_battery', 1], 144: ['strap_heart_rate (bpm)', 1], 146: ['step_speed_loss (cm/s)', 100], 147: ['step_speed_loss_percent (%)', 100] };
+const extraZ = m => { let z = m.$ ? { ...m.$ } : null; for (const k in UND) if (typeof m[k] === 'number') (z ||= {})[UND[k][0]] = m[k] / UND[k][1]; return z; };
+/* Jedes Feld jeder Nachricht, ohne Auswahl. Mehrere Messungen werden zu [Schnitt, Tiefst, Höchst, Anzahl]. Einzelmessungen und Koordinaten bleiben im Original. */
+const rnd = v => { const a = Math.abs(v); return !Number.isFinite(v) ? null : a >= 1000 ? Math.round(v) : a >= 1 ? Math.round(v * 100) / 100 : Math.round(v * 1e4) / 1e4; };
+function fieldStats(list, num) {
+  const P = (root.FitP || {})[num], F = P ? P[1] : {}, S = {}, T = {}, add = (n, v) => { const s = S[n] ||= [0, Infinity, -Infinity, 0]; s[0] += v; if (v < s[1]) s[1] = v; if (v > s[2]) s[2] = v; s[3]++; };
+  for (const m of list) { for (const id in m) { if (id === '_' || id === '$') continue; const f = F[id], [n, sc, of] = f ? f.split('|') : ['feld_' + id]; if (/Lat$|Long$/.test(n) || !f && num === 20 && (id === '0' || id === '1')) { T[n] = 'nur im Original, schützt Start und Ziel'; continue; } if (m._ && Array.isArray(m._[id])) continue; if (m[id] == null) continue; const t = id === '253' || /[tT]ime(stamp|Created)?$|^timestamp/.test(n) && m[id] > 6e8; if (t) { if (!T[id === '253' ? 'timestamp' : n]) T[id === '253' ? 'timestamp' : n] = new Date((m[id] + FIT_EPOCH) * 1000).toISOString(); continue; } add(n, m[id] / (+sc || 1) - (+of || 0)); }
+    if (m._) for (const [id, v] of Object.entries(m._)) { const [n, sc, of] = (F[id] || 'feld_' + id).split('|'); if (typeof v === 'string') { if (v) T[n] = T[n] && !T[n].split(', ').includes(v) && T[n].length < 200 ? T[n] + ', ' + v : T[n] || v; } else v.forEach((x, i) => { if (x != null) add(n + '_' + (i + 1), x / (+sc || 1) - (+of || 0)); }); }
+    if (m.$) for (const [n, v] of Object.entries(m.$)) if (typeof v === 'number') add(n, v); else if (v) T[n] = String(v); }
+  const o = {}; for (const [n, s] of Object.entries(S)) o[n] = s[3] === 1 || s[1] === s[2] ? rnd(s[2]) : [rnd(s[0] / s[3]), rnd(s[1]), rnd(s[2]), s[3]]; return { o, T };
+}
 function parseFit(buf) {
-  const recs = [], sess = [], lens = [], sets = [], laps = [], rr = [], X = {}, q = (v, k) => v != null ? v / k : null;
+  const recs = [], sess = [], lens = [], sets = [], laps = [], rr = [], X = {}, rest = {}, q = (v, k) => v != null ? v / k : null;
   for (const { num, m } of fitMsgs(buf)) {
+    if (num !== 20 && num !== 18 && num !== 78) (rest[num] ||= []).push(m);
     const d = { num };
     if (d.num === 20) {
       const sp = m[73] != null ? m[73] : m[6], al = m[78] != null ? m[78] : m[2];
       recs.push({ ts: m[253] + FIT_EPOCH, lat: m[0] != null ? m[0] * 180 / 2147483648 : null, lon: m[1] != null ? m[1] * 180 / 2147483648 : null, alt: al != null ? al / 5 - 500 : null, hr: m[3] != null ? m[3] : null, dist: m[5] != null ? m[5] / 100 : null, spd: sp != null ? sp / 1000 : null, pw: m[7] != null ? m[7] : null, cad: m[4] != null ? m[4] + (m[53] || 0) / 128 : null,
-        tc: q(m[13], 1), vo: q(m[39], 10), ct: q(m[41], 10), stb: q(m[84], 100), vr: q(m[83], 100), sl: q(m[85], 10), re: m[108] != null ? m[108] / 100 : q(m[99], 1), core: q(m[139], 100), rp: m[30] != null && m[30] & 128 ? m[30] & 127 : null, te: m[43] != null || m[44] != null ? mean([m[43], m[44]].filter(x => x != null)) / 2 : null, ps: m[45] != null || m[46] != null ? mean([m[45], m[46]].filter(x => x != null)) / 2 : q(m[47], 2), z: m.$ || null });
+        tc: q(m[13], 1), vo: q(m[39], 10), ct: q(m[41], 10), stb: q(m[84], 100), vr: q(m[83], 100), sl: q(m[85], 10), re: m[108] != null ? m[108] / 100 : q(m[99], 1), core: q(m[139], 100), rp: m[30] != null && m[30] & 128 ? m[30] & 127 : null, te: m[43] != null || m[44] != null ? mean([m[43], m[44]].filter(x => x != null)) / 2 : null, ps: m[45] != null || m[46] != null ? mean([m[45], m[46]].filter(x => x != null)) / 2 : q(m[47], 2), z: extraZ(m), m });
     } else if (d.num === 18) sess.push(m); else if (d.num === 101) lens.push(m); else if (d.num === 225) sets.push(m); else if (d.num === 19) laps.push(m); else if (d.num === 78) rr.push(...(m._ && Array.isArray(m._[0]) ? m._[0] : [m[0]]).filter(v => v != null).map(v => v / 1000));
     else if (d.num === 128) X.wx ||= m; else if (d.num === 7) X.zt = m; else if (d.num === 216 && (m[0] === 18 || !X.tz)) X.tz = m; else if (d.num === 229) X.met = m;
   }
@@ -177,7 +190,7 @@ function parseFit(buf) {
     const rs = sess.length > 1 && el ? recs.filter(r => r.ts >= t0 && r.ts <= t0 + el) : recs;
     out.push(makeActivity(rs, { t0, sport, trail: s[6] === 3, tm: s[8] != null ? s[8] / 1000 : null, dist: s[9] != null ? s[9] / 100 : null, kcal: s[11], hr: s[16], hrMax: s[17], asc: s[22], pw: s[20], src: 'FIT-Datei',
       ses: { te: q(s[24], 10), ate: q(s[137], 10), tl: s[168] != null && s[168] > 0 ? s[168] / 65536 : null, tc: q(s[57], 1), tcx: q(s[58], 1), ct: q(s[91], 10), vo: q(s[89], 10), vr: q(s[132], 100), sl: q(s[134], 10), stb: q(s[133], 100), rp: s[37] != null && s[37] & 32768 ? (s[37] & 16383) / 100 : null, cad: q(s[18], 1), re: s[169] != null ? s[169] / 100 : q(s[147], 1), pool: s[44] != null ? s[44] / 100 : null },
-      rr: sess.length > 1 ? null : rr, x: X, all: s, laps: laps.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH < t0 + el - 1)),
+      rr: sess.length > 1 ? null : rr, x: X, all: s, rest, laps: laps.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH < t0 + el - 1)),
       lens: lens.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH <= t0 + el + 5)), sets }));
   }
   if (!out.length) throw new Error('Keine unterstützte Sportart in der Datei');
@@ -259,7 +272,9 @@ function more(act, m, A, per, mov) {
   put('thr', { hr: ok(tz[13] ?? zt[2], 80, 230), max: ok(tz[11] ?? zt[1], 100, 240), rest: ok(tz[12], 25, 120), ftp: ok(tz[15] ?? zt[3], 50, 600), vo2: z.met && z.met[2] ? ok(R(z.met[2] / 10), 15, 95) : null });
   const L0 = (m.laps || []).slice(0, 120); if (L0.length > 1 || L0.length === 1 && L0[0][23] != null && L0[0][23] !== 0) act.laps = L0.map(x => Object.fromEntries(Object.entries({ t: x[8] != null ? R(x[8] / 1000, 0) : null, m: x[9] != null ? R(x[9] / 100, 0) : null, hr: x[15], hrx: x[16], pw: x[19], np: x[33], as: x[21], ds: x[22], i: x[23], cad: x[17] != null ? m.sport === 'run' ? x[17] * 2 : x[17] : null, ct: x[79] != null ? R(x[79] / 10, 0) : null, vr: x[118] != null ? R(x[118] / 100) : null, sw: x[73], s: x[71] }).filter(q => q[1] != null)));
   const dfa = rrState(m.rr); if (dfa) act.dfa = dfa;
-  if (m.all && root.FitP && root.FitP[18]) { const F = root.FitP[18][1], o = {}; for (const [id, v] of Object.entries(m.all)) { const f = F[id]; if (id === '_' || typeof v !== 'number' || !f && id !== '$') continue; const [n, sc, of] = f.split('|'); if (/time$|timestamp|Lat|Long|index|event|sport|trigger|zone|group|message|Position$/i.test(n) && !/totalTimer|totalElapsed|totalMoving|timeStanding/i.test(n)) continue; const y = v / (+sc || 1) - (+of || 0); if (Number.isFinite(y)) o[n] = R(y, 2); } if (m.all.$) for (const [k, v] of Object.entries(m.all.$)) if (typeof v === 'number') o[k] = R(v, 2); if (Object.keys(o).length) act.alle = o; }
+  if (m.all) { const x = fieldStats([m.all], 18); act.alle = Object.fromEntries(Object.entries(x.o).map(([k, v]) => ['Datei: ' + k, v])); act.txt = Object.fromEntries(Object.entries(x.T).map(([k, v]) => ['Datei: ' + k, v])); }
+  if (m.recs && m.recs.length && m.recs[0].m) { const x = fieldStats(m.recs.map(r => r.m), 20); act.rec = x.o; if (x.T.positionLat) (act.txt ||= {})['Verlauf: Position'] = x.T.positionLat; }
+  if (m.rest) { const o = {}; for (const [num, l] of Object.entries(m.rest)) { const P = (root.FitP || {})[num], n = P ? P[0] : 'nachricht_' + num, x = fieldStats(l, num); for (const [k, v] of Object.entries(x.o)) o[n + '.' + k] = v; for (const [k, v] of Object.entries(x.T)) if (k !== 'timestamp') o[n + '.' + k] = String(v).slice(0, 200); if (l.length > 1) o[n + '.Anzahl'] = l.length; } if (Object.keys(o).length) act.fit = o; }
   put('env', { t: R(t), max: tl.length ? tl[Math.floor(tl.length * .95)] : ok(S.tcx, -30, 60), core: R(avg('core', 34, 42), 2) });
   put('eff', { te: R(ok(S.te, 0, 5)), ate: R(ok(S.ate, 0, 5)), tl: R(ok(S.tl, 1, 3000), 0), resp: R(avg('re', 5, 80) ?? ok(S.re, 5, 80)) });
   if (m.sport === 'run') {
@@ -288,7 +303,7 @@ function atPace(k, a, acts, days = 120) {
 /* Hitzetage: Ausdauereinheiten ab 45 min, bei denen der Uhrensensor im Mittel mindestens 27 °C zeigte (liegt durch Hautwärme meist über der Luft) */
 const heatDays = (acts, t, n = 14) => [...new Set(acts.filter(a => a.env && a.env.t >= 27 && a.min >= 45 && ['run', 'bike'].includes(a.sport) && a.date <= t && diff(a.date, t) < n).map(a => a.date))];
 function makeActivity(recs, m) {
-  recs = recs.filter(r => Number.isFinite(r.ts)).sort((a, b) => a.ts - b.ts);
+  recs = recs.filter(r => Number.isFinite(r.ts)).sort((a, b) => a.ts - b.ts); m.recs = recs;
   const act = { id: 'a' + Math.round(m.t0) + m.sport, date: iso(new Date(m.t0 * 1000)), t0: Math.round(m.t0), sport: m.sport, trail: !!m.trail, title: m.title || '', src: m.src };
   const hist = {}, per = [], splits = []; let mov = 0, asc = 0, lastAlt = null, e1 = [0, 0, 0], total = 0;
   const step = m.sport === 'bike' ? 5000 : 1000; let sT = 0, sHr = 0, sHrT = 0, sAlt = null, sAsc = 0, next = step, d0 = null, lastD = 0;
@@ -330,11 +345,11 @@ function makeActivity(recs, m) {
   }
   more(act, m, A, per, mov);
   /* Werte von Zusatzsensoren (Connect IQ). Bekannte Wärmewerte bekommen feste Namen, alles andere bleibt unter seinem eigenen. */
-  const ZK = k => { const q = k.toLowerCase(); return /skin.*temp/.test(q) ? 'ht' : /heat.*strain|\bhsi\b/.test(q) ? 'hsi' : /core.*temp|body.*temp/.test(q) && !/quality|reserved/.test(q) ? 'kt' : null; }, OKZ = { kt: v => v > 33 && v < 43, ht: v => v > 15 && v < 45, hsi: v => v >= 0 && v <= 20 }, extra = {};
-  for (const x of A) { const q = x.q, w = {}; if (q.core != null && OKZ.kt(q.core)) w.kt = q.core; if (q.z) for (const [k, v] of Object.entries(q.z)) if (typeof v === 'number' && Number.isFinite(v)) { const id = ZK(k); if (id) { if (OKZ[id](v)) w[id] = v; } else if (!/quality|reserved/i.test(k)) { (extra[k] ||= []).push(v); (w.o ||= {})[k] = v; } } x.w = w; }
-  { const sec = k => A.filter(x => x.w[k] != null), R = (v, n = 100) => Math.round(v * n) / n, st = k => { const l = sec(k), T = l.reduce((q, x) => q + (x.dt || 0), 0); if (l.length < 10 || T < 120) return null; const v = l.map(x => x.w[k]); return { avg: R(l.reduce((q, x) => q + x.w[k] * (x.dt || 0), 0) / T), max: R(Math.max(...v)), min: R(Math.min(...v)), start: R(v[0]), end: R(v[v.length - 1]) }; }, h = { core: st('kt'), skin: st('ht'), hsi: st('hsi') };
-    if (h.hsi) { const z = [0, 0, 0, 0]; for (const x of sec('hsi')) z[x.w.hsi < 1 ? 0 : x.w.hsi < 3 ? 1 : x.w.hsi < 7 ? 2 : 3] += x.dt || 0; h.hsi.z = z.map(t => Math.round(t / 6) / 10); } for (const k of Object.keys(h)) if (!h[k]) delete h[k]; if (h.core || h.skin || h.hsi) act.hitze = h;
-    const ks = Object.keys(extra).filter(k => extra[k].length >= 10 && new Set(extra[k]).size > 1).slice(0, 12); if (ks.length) act.zus = Object.fromEntries(ks.map(k => [k, { avg: R(mean(extra[k])), max: R(Math.max(...extra[k])), min: R(Math.min(...extra[k])) }])); }
+  const ZK = k => { const q = k.toLowerCase(); return /^est\b.*(core|body).*temp|estimat.*temp/.test(q) ? 'et' : /skin.*temp/.test(q) ? 'ht' : /heat.*strain|\bhsi\b/.test(q) ? 'hsi' : /core.*temp|body.*temp/.test(q) && !/quality|reserved/.test(q) ? 'kt' : null; }, OKZ = { et: v => v > 33 && v < 43, kt: v => v > 33 && v < 43, ht: v => v > 15 && v < 45, hsi: v => v >= 0 && v <= 20 }, extra = {};
+  for (const x of A) { const q = x.q, w = {}; if (q.core != null && OKZ.kt(q.core)) w.kt = q.core; if (q.z) for (const [k, v] of Object.entries(q.z)) if (typeof v === 'number' && Number.isFinite(v)) { const id = ZK(k); if (id && OKZ[id](v)) w[id] ??= v; (extra[k] ||= []).push(v); (w.o ||= {})[k] = v; } x.w = w; }
+  { const sec = k => A.filter(x => x.w[k] != null), R = (v, n = 100) => Math.round(v * n) / n, st = k => { const l = sec(k), T = l.reduce((q, x) => q + (x.dt || 0), 0); if (l.length < 10 || T < 120) return null; const v = l.map(x => x.w[k]); return { avg: R(l.reduce((q, x) => q + x.w[k] * (x.dt || 0), 0) / T), max: R(Math.max(...v)), min: R(Math.min(...v)), start: R(v[0]), end: R(v[v.length - 1]) }; }, h = { core: st('kt'), skin: st('ht'), hsi: st('hsi'), est: st('et') };
+    if (h.hsi) { const z = [0, 0, 0, 0]; for (const x of sec('hsi')) z[x.w.hsi < 1 ? 0 : x.w.hsi < 3 ? 1 : x.w.hsi < 7 ? 2 : 3] += x.dt || 0; h.hsi.z = z.map(t => Math.round(t / 6) / 10); } for (const k of Object.keys(h)) if (!h[k]) delete h[k]; if (h.core || h.skin || h.hsi || h.est) act.hitze = h;
+    const ks = Object.keys(extra), ext = (v, f) => v.reduce((a, b) => f(a, b)); if (ks.length) act.zus = Object.fromEntries(ks.map(k => [k, { avg: R(mean(extra[k])), max: R(ext(extra[k], (a, b) => a > b ? a : b)), min: R(ext(extra[k], (a, b) => a < b ? a : b)), n: extra[k].length }])); }
   { const mh = []; for (const x of A) if (x.hr) { const i = Math.floor(x.t / 60); (mh[i] ||= [0, 0]); mh[i][0] += x.hr; mh[i][1]++; } const h = Array.from(mh, x => x ? x[0] / x[1] : null); if (h.filter(Boolean).length >= 10) { const T = coreTemp(h), R = x => Math.round(x * 100) / 100; act.kt = { max: R(Math.max(...T)), end: R(T[T.length - 1]), h38: T.filter(x => x >= 38.5).length }; } }
   /* Running Impact: Strecke nach Tempo (Stufen zu 0,2 m/s), schon mit dem Steigungsfaktor gewichtet. Das Tempo wird erst bei der Anzeige bewertet. */
   if (m.sport === 'run' && A.length > 20 && total > 300) {
@@ -344,16 +359,16 @@ function makeActivity(recs, m) {
   }
   let stream = null;
   if (A.length > 20) {
-    const n = Math.min(300, A.length), k = A.length / n; stream = { t: [], hr: [], v: [], alt: [], pw: [], cad: [], ct: [], vr: [], tc: [], re: [], kt: [], ht: [], hsi: [], lat: [], lon: [] }; const zk = Object.keys(act.zus || {}); zk.forEach((k, i) => { stream['z' + i] = []; });
+    const n = Math.min(300, A.length), k = A.length / n; stream = { t: [], hr: [], v: [], alt: [], pw: [], cad: [], ct: [], vr: [], tc: [], re: [], kt: [], ht: [], hsi: [], et: [], lat: [], lon: [] }; const zk = Object.keys(act.zus || {}).filter(k => act.zus[k].min !== act.zus[k].max && !(ZK(k) && ZK(k) !== 'et' && !/ciq|app \d/i.test(k)) && !/^(wrist|strap)_heart/.test(k)); zk.forEach((k, i) => { stream['z' + i] = []; }); if (zk.length) stream.zn = zk;
     const fx = recs.filter(r => r.lat != null), f = fx[0], l = fx[fx.length - 1];
     for (let i = 0; i < n; i++) {
       const s = A.slice(Math.floor(i * k), Math.max(Math.floor(i * k) + 1, Math.floor((i + 1) * k))), g = key => { const z = s.map(x => x[key]).filter(x => x != null); return z.length ? mean(z) : null; };
       const T = s.reduce((q, x) => q + x.dt, 0), z = s[Math.floor(s.length / 2)], r = (x, q) => x == null ? null : Math.round(x * q) / q;
-      stream.t.push(Math.round(z.t)); stream.hr.push(r(g('hr'), 1)); stream.v.push(T ? r(s.reduce((q, x) => q + x.dd, 0) / T, 100) : 0); stream.alt.push(r(g('alt'), 1)); stream.pw.push(r(g('pw'), 1)); const gq = (k, a, b) => { const y = s.map(x => x.q[k]).filter(v => v != null && v >= a && v <= b); return y.length ? mean(y) : null; }, cd = s.map(x => x.cad).filter(v => v > 0); stream.cad.push(cd.length ? r(mean(cd) * (m.sport === 'run' ? 2 : 1), 1) : null); stream.ct.push(m.sport === 'run' ? r(gq('ct', 120, 400), 1) : null); stream.vr.push(m.sport === 'run' ? r(gq('vr', 3, 20), 10) : null); stream.tc.push(r(gq('tc', -30, 60), 1)); stream.re.push(r(gq('re', 5, 80), 1)); for (const k of ['kt', 'ht', 'hsi']) { const y = s.map(x => x.w[k]).filter(v => v != null); stream[k].push(y.length ? r(mean(y), 100) : null); } zk.forEach((k, i) => { const y = s.map(x => x.w.o && x.w.o[k]).filter(v => v != null); stream['z' + i].push(y.length ? r(mean(y), 100) : null); });
+      stream.t.push(Math.round(z.t)); stream.hr.push(r(g('hr'), 1)); stream.v.push(T ? r(s.reduce((q, x) => q + x.dd, 0) / T, 100) : 0); stream.alt.push(r(g('alt'), 1)); stream.pw.push(r(g('pw'), 1)); const gq = (k, a, b) => { const y = s.map(x => x.q[k]).filter(v => v != null && v >= a && v <= b); return y.length ? mean(y) : null; }, cd = s.map(x => x.cad).filter(v => v > 0); stream.cad.push(cd.length ? r(mean(cd) * (m.sport === 'run' ? 2 : 1), 1) : null); stream.ct.push(m.sport === 'run' ? r(gq('ct', 120, 400), 1) : null); stream.vr.push(m.sport === 'run' ? r(gq('vr', 3, 20), 10) : null); stream.tc.push(r(gq('tc', -30, 60), 1)); stream.re.push(r(gq('re', 5, 80), 1)); for (const k of ['kt', 'ht', 'hsi', 'et']) { const y = s.map(x => x.w[k]).filter(v => v != null); stream[k].push(y.length ? r(mean(y), 100) : null); } zk.forEach((k, i) => { const y = s.map(x => x.w.o && x.w.o[k]).filter(v => v != null); stream['z' + i].push(y.length ? r(mean(y), 100) : null); });
       const ok = z.lat != null && hav(f.lat, f.lon, z.lat, z.lon) > HIDE && hav(l.lat, l.lon, z.lat, z.lon) > HIDE;
       stream.lat.push(ok ? r(z.lat, 1e5) : null); stream.lon.push(ok ? r(z.lon, 1e5) : null);
     }
-    for (const key of Object.keys(stream)) if (stream[key].every(x => x == null)) delete stream[key];
+    for (const key of Object.keys(stream)) if (key !== 'zn' && stream[key].every(x => x == null)) delete stream[key];
   }
   return { act, stream };
 }

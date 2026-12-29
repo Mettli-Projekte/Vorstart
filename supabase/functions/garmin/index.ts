@@ -63,7 +63,7 @@ const main = async (k: string, start: any) => {
   if (!KEY) { await save({ ...st, at: now, ok: false, code: 'fehlt' }); console.log('Secret GARMIN_API_KEY fehlt.'); return; }
   let pub; try { pub = await sub.importKey('raw', Buffer.from(cfg.key, 'base64'), { name: 'ECDH', namedCurve: 'P-256' }, false, []); } catch { await save({ ...st, at: now, ok: false, code: 'pub' }); return; }
   const today = new Intl.DateTimeFormat('sv-SE', { timeZone: cfg.tz || 'Europe/Berlin' }).format(new Date()), ks = tag('schluessel');
-  if (st.kid !== cfg.kid || st.wish !== cfg.wish) Object.assign(st, { kid: cfg.kid, wish: cfg.wish, dayTo: null, dayDone: false, actDone: false, actPage: 0, h: {}, a: [] });
+  if (st.kid !== cfg.kid || st.wish !== cfg.wish) Object.assign(st, { kid: cfg.kid, wish: cfg.wish, frisch: 0, dayTo: null, dayDone: false, actDone: false, actPage: 0, h: {}, a: [] });
   if (st.ks !== ks) Object.assign(st, { ks, h: {}, a: [] });
   const since = add(today, -(cfg.days || 365)), actSince = add(today, -(cfg.actDays || 730)); st.h ||= {}; st.a ||= []; const seen = new Set(st.a); let files = 0, code = null;
   const put = async (name: string, obj: any) => { const c = await seal(pub, cfg.kid, name, obj); box.push({ p: `garmin/in/${name}.bin`, s: await gitSha(c), c }); since0 += c.length; files++; };
@@ -85,8 +85,11 @@ const main = async (k: string, start: any) => {
   };
   try {
     await login();
-    for (let s = 0; s < 100; s += 20) if (await actsPage(s, add(today, -14)) < 20) break;
-    for (let i = 0; i < 4; i++) await dayOf(add(today, -i));
+    /* Neueste Tage und Einheiten: während des langen Nachholens nur einmal je Stunde, sonst bei jedem Lauf */
+    if ((st.dayDone && st.actDone) || !(Date.now() - st.frisch < 36e5) || st.now !== today) {
+      for (let s = 0; s < 100; s += 20) if (await actsPage(s, add(today, -14)) < 20) break;
+      for (let i = 0; i < 4; i++) await dayOf(add(today, -i)); st.frisch = Date.now();
+    }
     if (st.now !== today) { const o = { k: 'stand', v: 1, date: today, zones: await get('/biometric-service/heartRateZones/v2'), fit: await get(`/fitnessage-service/fitnessage/v2/${today}`), user: await get('/userprofile-service/userprofile/settings'), ziel: await get(`/goal-service/goal/user/effective/weightgoal/${add(today, -30)}/${today}`), arten: await get('/activity-service/activity/activityTypes/simple') }; if (o.zones || o.fit || o.user) await put(tag('stand'), o); st.now = today; }
     /* Zuerst die letzten 35 Tage für die Vergleichswerte, dann alle Einheiten, dann der Rest des Jahres */
     const tage = async (bis: string) => { while (!st.dayDone) { const d = st.dayTo || add(today, -4); if (d < since) { st.dayDone = true; break; } if (d < bis) break; await dayOf(d); st.dayTo = add(d, -1); } };

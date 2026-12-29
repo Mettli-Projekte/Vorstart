@@ -1,6 +1,6 @@
 /* Nur Programmdateien im Offline-Speicher, nie Daten. Netz zuerst, damit Updates ankommen. */
-const NAME = 'vorstart-5';
-const FILES = ['./', 'index.html', 'core.js', 'body.js', 'store.js', 'app.js', 'manifest.webmanifest', 'fonts/hanken-grotesk.woff2', 'fonts/jetbrains-mono.woff2', 'vendor/fflate.js', 'icons/icon-192.png', 'icons/icon-512.png'];
+const NAME = 'vorstart-6';
+const FILES = ['./', 'index.html', 'core.js', 'body.js', 'garmin.js', 'store.js', 'app.js', 'manifest.webmanifest', 'fonts/hanken-grotesk.woff2', 'fonts/jetbrains-mono.woff2', 'vendor/fflate.js', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(NAME).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x.startsWith('vorstart-') && x !== NAME).map(x => caches.delete(x)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {

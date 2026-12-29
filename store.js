@@ -105,7 +105,31 @@ async function sync() {
   running = true; clearTimeout(timer); say('Gleiche ab …');
   try { for (let n = 0; ; n++) { if (await round()) break; if (n > 4) throw err('Abgleich kollidiert mit einem anderen Gerät. Später erneut.'); } state.at = Date.now(); say('Abgeglichen'); }
   catch (e) { say(e.code === 'offline' ? 'Offline. Wird später abgeglichen.' : e.message, e.code === 'offline'); }
-  running = false; if (again) { again = false; later(); }
+  running = false; if (again) { again = false; later(); } if (state.ok) empty();
+}
+/* ---------- Garmin-Eingang ----------
+   Das Programm im Datenrepo verschlüsselt mit unserem öffentlichen Schlüssel. Der private liegt nur im Tresor. */
+const GKEY = `data/users/${ME}/geheim/garmin`, GPUB = 'garmin/tresor-pub.json';
+let inbox = new Map(), kill = new Map(), boxing = false, gst = null, gstSha = null, bad = 0;
+async function unseal(jwk, kid, name, txt) {
+  const u = un64(txt); if (u[0] !== 1 || u.length < 95) throw err('Unbekanntes Format');
+  const ep = u.slice(1, 66), iv = u.slice(66, 78), k0 = await sub.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']), pub = await sub.importKey('raw', ep, { name: 'ECDH', namedCurve: 'P-256' }, false, []), z = await sub.deriveBits({ name: 'ECDH', public: pub }, k0, 256);
+  const k = await sub.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: ep, info: enc.encode('vorstart/garmin/1/' + kid) }, await sub.importKey('raw', z, 'HKDF', false, ['deriveKey']), { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  const gz = await sub.decrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(name) }, k, u.subarray(78)); return JSON.parse(await new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+}
+async function empty() {
+  const x = mem.get(GKEY); if (boxing || !cfg || !K || !x || !x.d || !Vault.onbox) return; boxing = true; let done = 0;
+  try {
+    for (;;) {
+      const all = [...inbox].filter(([n, sha]) => kill.get(n) !== sha), part = all.slice(0, 8).map(([name, sha]) => ({ name, sha })); if (!part.length) break;
+      say(`Lese Garmin-Daten, noch ${all.length} …`); const got = await blobs(part), list = [];
+      for (const p of part) try { list.push(await unseal(x.d.jwk, x.d.kid, p.name, got.get(p.name))); } catch (e) { bad++; }
+      await Vault.onbox(list); for (const p of part) kill.set(p.name, p.sha); done += list.length;
+      if (done % 64 === 0) { boxing = false; await sync(); return; }
+    }
+    if (done) { if (Vault.onboxdone) Vault.onboxdone(done); say('Garmin-Daten übernommen'); later(); }
+  } catch (e) { say(e.code === 'offline' ? 'Offline. Wird später abgeglichen.' : 'Garmin-Daten nicht lesbar: ' + e.message, e.code === 'offline'); }
+  boxing = false;
 }
 async function round() {
   const R = '/repos/' + cfg.repo + '/git', head = (await api(`${R}/ref/heads/${encodeURIComponent(cfg.branch)}`)).object.sha;
@@ -118,6 +142,8 @@ async function round() {
       if (h.id !== V.id) throw err('Im Datenrepo liegt ein anderer Tresor.');
       if (h.rev > V.rev) { V = h; await store('meta', [['vault', V]]); } else if (h.rev < V.rev) pushHead = true;
     } else if (!vt) pushHead = true;
+    inbox = new Map(tree.tree.filter(x => x.type === 'blob' && /^garmin\/in\/[0-9a-f]{40}\.bin$/.test(x.path)).map(x => [x.path.slice(10, -4), x.sha]));
+    const gs = tree.tree.find(x => x.path === 'garmin/stand.json'); if (gs && gs.sha !== gstSha) try { const b = await api(`${R}/blobs/${gs.sha}`), o = JSON.parse(dec.decode(un64(b.content))); gst = { at: o.at, ok: !!o.ok, code: o.code || null, voll: !!o.voll }; gstSha = gs.sha; } catch (e) { if (e.code === 'offline') throw e; }
     const rem = tree.tree.filter(x => x.type === 'blob' && /^d\/[0-9a-f]{64}$/.test(x.path)).map(x => ({ name: x.path.slice(2), sha: x.sha })), seen = new Set(rem.map(x => x.name));
     const need = rem.filter(x => { const r = recs.get(x.name); return !r || x.sha !== r.sha && x.sha !== r.base; }), got = await blobs(need), put = [], paths = [];
     await queue(async () => {
@@ -138,13 +164,16 @@ async function round() {
     if (paths.length) fire(paths);
   }
   const out = [...recs].filter(x => x[1].dirty).map(([n, r]) => [n, r.c, r.sha]);
-  if (!out.length && !pushHead) { cfg.last = head; await saveCfg(); return true; }
+  const gone = [...kill].filter(([n, sha]) => inbox.get(n) === sha).map(x => x[0]);
+  if (!out.length && !pushHead && !gone.length) { cfg.last = inbox.size ? null : head; await saveCfg(); return true; }
   const ent = out.map(x => ({ path: 'd/' + x[0], mode: '100644', type: 'blob', content: x[1] })); if (pushHead) ent.push({ path: 'tresor.json', mode: '100644', type: 'blob', content: headTxt(V) });
-  for (let i = 0; i < ent.length;) { const part = []; let size = 0; while (i < ent.length && part.length < 100 && size < 1500000) { size += ent[i].content.length; part.push(ent[i++]); } if (ent.length > 100) say(`Sende ${i} von ${ent.length} …`); base = (await api(`${R}/trees`, { method: 'POST', body: { base_tree: base, tree: part } })).sha; }
+  for (const n of gone) ent.push({ path: `garmin/in/${n}.bin`, mode: '100644', type: 'blob', sha: null });
+  for (let i = 0; i < ent.length;) { const part = []; let size = 0; while (i < ent.length && part.length < 100 && size < 1500000) { size += (ent[i].content || '').length; part.push(ent[i++]); } if (ent.length > 100) say(`Sende ${i} von ${ent.length} …`); base = (await api(`${R}/trees`, { method: 'POST', body: { base_tree: base, tree: part } })).sha; }
   const com = await api(`${R}/commits`, { method: 'POST', body: { message: 'Abgleich', tree: base, parents: [head] } });
   try { await api(`${R}/refs/heads/${encodeURIComponent(cfg.branch)}`, { method: 'PATCH', body: { sha: com.sha, force: false } }); } catch (e) { if (e.status === 422 || e.status === 409) return false; throw e; }
   await queue(async () => { const put = []; for (const [n, , sha] of out) { const r = recs.get(n); r.base = sha; if (r.sha === sha) r.dirty = 0; put.push([n, r]); } await store('docs', put); });
-  cfg.last = com.sha; await saveCfg(); return ![...recs.values()].some(r => r.dirty) || true;
+  for (const n of gone) { inbox.delete(n); kill.delete(n); }
+  cfg.last = inbox.size ? null : com.sha; await saveCfg(); return ![...recs.values()].some(r => r.dirty) || true;
 }
 const saveCfg = async () => store('meta', [['sync', cfg ? await seal('sync', cfg) : undefined]]);
 
@@ -202,18 +231,28 @@ const ready = new Promise(r => { done = r; });
 function save({ filename, data }) { const u = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' })), a = document.createElement('a'); a.href = u; a.download = filename; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 60000); }
 window.claude = { use: async n => { await ready; return { db: { doc: docRef, collection: colRef }, user: { id: async () => ME }, downloads: { save: async o => save(o) } }[n] || null; } };
 const Vault = window.Vault = {
-  onstate: null, get state() { return { ...state, repo: cfg && cfg.repo, open: [...recs.values()].filter(r => r.dirty).length }; }, sync,
+  onstate: null, get state() { return { ...state, repo: cfg && cfg.repo, open: [...recs.values()].filter(r => r.dirty).length, garmin: { an: !!(mem.get(GKEY) && mem.get(GKEY).d), stand: gst, wartet: inbox.size - kill.size, fehler: bad } }; }, sync, onbox: null, onboxdone: null,
+  /* Schlüsselpaar anlegen (oder das vorhandene nehmen) und den öffentlichen Teil ins Datenrepo legen */
+  async garminOn({ days = 120, actDays = 365 } = {}) {
+    if (!cfg) throw err('Verbinde zuerst den Abgleich mit GitHub.'); await sync(); if (!state.ok) throw err(state.text);
+    let x = mem.get(GKEY); if (!x || !x.d) { const k = await sub.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']), jwk = await sub.exportKey('jwk', k.privateKey); await queue(() => write(GKEY, { kid: hex(rnd(8)), jwk, pub: null })); const raw = b64(await sub.exportKey('raw', k.publicKey)); await queue(() => write(GKEY, { ...mem.get(GKEY).d, pub: raw })); x = mem.get(GKEY); }
+    await sync(); if (!state.ok) throw err(state.text);
+    let sha; try { sha = (await api(`/repos/${cfg.repo}/contents/${GPUB}`)).sha; } catch (e) { if (e.status !== 404) throw e; }
+    await api(`/repos/${cfg.repo}/contents/${GPUB}`, { method: 'PUT', body: { message: 'Garmin verbunden', branch: cfg.branch, ...(sha ? { sha } : {}), content: b64(enc.encode(JSON.stringify({ v: 1, kid: x.d.kid, key: x.d.pub, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, days, actDays, wish: Date.now().toString(36) }, null, 1))) } });
+    cfg.last = null; await sync();
+  },
+  async garminOff() { let f; try { f = await api(`/repos/${cfg.repo}/contents/${GPUB}`); } catch (e) { if (e.status !== 404) throw e; } if (f) await api(`/repos/${cfg.repo}/contents/${GPUB}`, { method: 'DELETE', body: { message: 'Garmin getrennt', branch: cfg.branch, sha: f.sha } }); await queue(() => write(GKEY, null)); cfg.last = null; await sync(); },
   async connect(repo, token) { token = token.trim(); const r = await checkRepo(cleanRepo(repo), token); if (r.vault && r.vault.id !== V.id) throw err('Dort liegt schon ein anderer Tresor. Nimm ein leeres Repo oder verbinde dieses Gerät beim ersten Start.');
     if (!r.vault) await api(`/repos/${r.repo}/contents/tresor.json`, { method: 'PUT', body: { message: 'Tresor angelegt', content: b64(enc.encode(headTxt(V))), ...(r.branch ? { branch: r.branch } : {}) } }, token);
     cfg = { repo: r.repo, branch: r.branch, token, last: null }; await saveCfg(); await sync(); if (!state.ok) throw err(state.text); },
   async disconnect() { cfg = null; await saveCfg(); say('Nur auf diesem Gerät'); },
   async password(old, neu) { goodPass(neu); const m = await unwrap(V.pass, old, V.id + '/pass'); V = { ...V, rev: V.rev + 1, pass: await wrap(m, neu, V.id + '/pass') }; m.fill(0); await store('meta', [['vault', V]]); if (cfg) { cfg.last = null; await sync(); } },
   backup() { save({ filename: 'vorstart-backup-' + Core.iso(new Date()) + '.vorstart', data: JSON.stringify({ vault: V, docs: Object.fromEntries([...recs].map(([n, r]) => [n, r.c])) }) }); },
-  async importJson(j) { if (!j || !j.prof && !j.acts || j.beispiel) throw err('Das ist kein Vorstart-Export (oder nur Beispieldaten).'); const P = `data/users/${ME}/profile`; let n = 0; if (j.prof) { await queue(() => write(P, j.prof)); n++; } for (const k of ['acts', 'days', 'meals', 'favs', 'plan']) for (const [id, d] of Object.entries(j[k] || {})) if (/^[\w.:-]{1,120}$/.test(id) && d && typeof d === 'object') { await queue(() => write(`${P}/${k}/${id}`, d)); n++; } return n; },
+  async importJson(j) { if (!j || !j.prof && !j.acts || j.beispiel) throw err('Das ist kein Vorstart-Export (oder nur Beispieldaten).'); const P = `data/users/${ME}/profile`; let n = 0; if (j.prof) { await queue(() => write(P, j.prof)); n++; } for (const k of ['acts', 'days', 'meals', 'favs', 'plan', 'gday']) for (const [id, d] of Object.entries(j[k] || {})) if (/^[\w.:-]{1,120}$/.test(id) && d && typeof d === 'object') { await queue(() => write(`${P}/${k}/${id}`, d)); n++; } return n; },
   async lock() { await store('meta', [['keys', undefined]]); location.reload(); },
   async wipe() { idb.close(); await new Promise(r => { const q = indexedDB.deleteDatabase('vorstart-tresor'); q.onsuccess = q.onerror = q.onblocked = r; }); location.reload(); },
 };
-addEventListener('online', () => sync()); document.addEventListener('visibilitychange', () => { if (cfg && K) sync(); });
+setInterval(() => { if (cfg && K && !document.hidden) sync(); }, 15 * 60e3); addEventListener('online', () => sync()); document.addEventListener('visibilitychange', () => { if (cfg && K) sync(); });
 (async () => {
   if (!window.isSecureContext || !sub) return gate('<p>Vorstart braucht eine sichere Verbindung (https), sonst kann der Browser nicht verschlüsseln.</p>', async () => {});
   try { await openDb(); V = await get('meta', 'vault'); if (!V) return SCREEN.start(); const k = await get('meta', 'keys'); if (k) { K = k; await load(); finish(); } else SCREEN.auf(); }

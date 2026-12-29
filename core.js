@@ -329,6 +329,7 @@ function makeActivity(recs, m) {
     if (seg > total * .8) { act.desc = Math.round(desc); act.dh = Math.round(dh / 6) / 10; act.up = Math.round(up / 6) / 10; act.eq = Math.round(eq / seg * total); if (act.asc / (total / 1000) > 20) { delete act.drift; delete act.driftBy; } /* Höhenprofil verfälscht die Drift */ }
   }
   more(act, m, A, per, mov);
+  { const mh = []; for (const x of A) if (x.hr) { const i = Math.floor(x.t / 60); (mh[i] ||= [0, 0]); mh[i][0] += x.hr; mh[i][1]++; } const h = Array.from(mh, x => x ? x[0] / x[1] : null); if (h.filter(Boolean).length >= 10) { const T = coreTemp(h), R = x => Math.round(x * 100) / 100; act.kt = { max: R(Math.max(...T)), end: R(T[T.length - 1]), h38: T.filter(x => x >= 38.5).length }; } }
   /* Running Impact: Strecke nach Tempo (Stufen zu 0,2 m/s), schon mit dem Steigungsfaktor gewichtet. Das Tempo wird erst bei der Anzeige bewertet. */
   if (m.sport === 'run' && A.length > 20 && total > 300) {
     const b = {}; let a = A[0], t = 0, w = 0, dk = 0, uk = 0, cs = 0, ct = 0;
@@ -445,6 +446,25 @@ const fuelRate = min => min < 75 ? [0, 0] : min <= 150 ? [30, 60] : [60, 90];
 /* ---------- Zonen, Vergleich, Fazit ---------- */
 const ZB = [0, .85, .9, .95, 1, 9];
 const ZN = ['Z1 sehr locker', 'Z2 locker', 'Z3 zügig', 'Z4 Schwelle', 'Z5 hart'];
+/* Kerntemperatur aus dem Pulsverlauf (Kalman-Filter, ein Wert je Minute).
+   Buller 2013, 10.1088/0967-3334/34/7/781: Zustand 1 / 0,022 °C, Pulsstreuung 18,88. Beobachtungskurve in der späteren Sigmoid-Fassung, sie passt auch in Ruhe. */
+const hrAt = c => 41 + 152 / (1 + .06 * Math.exp(-.89 * (c - 37.84))) ** (1 / .07);
+function coreTemp(hr, c0 = 37.1) { let c = c0, v = 0; return hr.map(h => { v += .022 ** 2; if (h) { const k0 = (hrAt(c + .01) - hrAt(c - .01)) / .02, k = v * k0 / (k0 * k0 * v + 18.88 ** 2); c += k * (h - hrAt(c)); v *= 1 - k * k0; } return c; }); }
+function coreStream(s) { if (!s || !s.hr) return null; const n = Math.floor(s.t[s.t.length - 1] / 60), h = []; let j = 0; for (let i = 0; i <= n; i++) { while (j < s.t.length - 1 && s.t[j + 1] <= i * 60) j++; h.push(s.hr[j]); } const T = coreTemp(h); return s.t.map(t => Math.round(T[Math.min(T.length - 1, Math.max(0, Math.floor(t / 60)))] * 100) / 100); }
+/* Fett und Kohlenhydrate im Training. RER nach Rothschild 2022 (10.1007/s40279-022-01727-7, Tabelle 2, Modell II), Umrechnung nach Jeukendrup und Wallis 2005.
+   Das Modell gilt für lockeres bis mittleres Training. Ab 64 % VO2max gleitend bis RER 1,0 bei 89 %, dort war Fett bei Achten 2002 (10.1097/00005768-200201000-00015) vernachlässigbar. Annahme: Schwelle = 85 % VO2max. x: { vo2, rest, cho, fat, during } */
+const GE = .215;
+const split = q => { q = clamp(q, .7, .9965); const c = Math.max(0, 4.21 * q - 2.962) * 4.07, f = Math.max(0, 1.695 - 1.701 * q) * 9.75; return c / (c + f); };
+function rer(pct, min, p, x) { const cap = Math.min(pct, 64), m = p.sex === 'w' ? 0 : 1, d = x.during || 0; let q = .912 + .0058 * x.cho - .0129 * x.fat + .0002 * 50 + .0007 * d - .0004 * min + .0008 * cap + .0328 * m - .0012 * (p.age || 40) - .0013 * x.vo2 + 6e-7 * min * d - .0004 * m * d; if (pct > 64) q += (1 - q) * Math.min(1, (pct - 64) / 25); return clamp(q, .72, 1); }
+function fuel(a, p, x) {
+  const avg = a.pw || (a.alle || {}).avgPower, kj = a.sport === 'bike' && avg ? avg * a.min * .06 : null, kcal = kj ? kj / 4.184 / GE : a.kcal || (p.weight ? burn(a.sport, a.min, p.weight) + p.weight * a.min / 60 : null); if (!kcal || !a.min) return null;
+  const from = kj ? 'Leistungsmesser' : a.kcal ? 'Kalorien der Uhr' : 'Schätzung aus Sportart und Dauer', pc = h => clamp((h - x.rest) / (p.lthr - x.rest) * 85, 20, 105); let B;
+  if (p.lthr && a.hist) B = Object.entries(a.hist).map(([h, s]) => [pc(+h), +s]); else if (p.lthr && a.hr) B = [[pc(a.hr), 1]]; else if (avg && p.ftp && a.sport === 'bike') B = [[clamp(avg / p.ftp * 85, 20, 105), 1]]; else return { kcal: Math.round(kcal), from, c: null };
+  const W = B.reduce((s, b) => s + b[0] * b[1], 0), share = o => B.reduce((s, b) => s + b[0] * b[1] / W * split(rer(b[0], a.min / 2, p, x) + o), 0), c = share(0), R = Math.round;
+  return { kcal: R(kcal), from, c, lo: share(-.04), hi: share(.04), pct: R(W / B.reduce((s, b) => s + b[1], 0)), kc: R(kcal * c), kf: R(kcal * (1 - c)), gc: R(kcal * c / 4.07), gf: R(kcal * (1 - c) / 9.75) };
+}
+/* Ruhe und Alltag: angenommener RQ 0,82 */
+const REST = split(.82);
 function zones(a, p) { if (!a.hist || !p.lthr) return null; const z = [0, 0, 0, 0, 0]; for (const [b, s] of Object.entries(a.hist)) { const r = b / p.lthr; for (let i = 0; i < 5; i++) if (r >= ZB[i] && r < ZB[i + 1]) z[i] += s; } return z; }
 function similar(a, acts) {
   return acts.filter(b => b.id !== a.id && b.sport === a.sport && !!b.trail === !!a.trail && b.t0 < a.t0 && (a.dist && b.dist ? Math.abs(b.dist / a.dist - 1) <= .2 : Math.abs(b.min / a.min - 1) <= .2)).sort((x, y) => y.t0 - x.t0).slice(0, 5);
@@ -472,5 +492,5 @@ function verdict(a, acts, p, planned) {
 /* Geschätztes Maximum nach Epley: Gewicht × (1 + Wiederholungen ÷ 30) */
 const oneRm = (kg, reps) => reps === 1 ? kg : kg * (1 + reps / 30);
 
-root.Core = { fitAll, fitMsgs, dfa1, atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
+root.Core = { coreTemp, coreStream, hrAt, fuel, rer, split, REST, fitAll, fitMsgs, dfa1, atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
 })(typeof window !== 'undefined' ? window : globalThis);

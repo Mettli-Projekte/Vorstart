@@ -16,10 +16,14 @@ const rpc = async (name: string, args: any) => { const r = await fetch(`${Deno.e
 const gitSha = async (t: string) => { const b = Buffer.from(t); return createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex'); };
 class Stop extends Error {}
 
-let token = '', calls = 0, last = 0, T0 = 0, KEY = '';
+let token = '', calls = 0, last = 0, T0 = 0, KEY = '', zahl: any = {};
 const tag = (s: string) => createHmac('sha256', KEY).update(s).digest('hex').slice(0, 40), sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function login() {
-  const r = await fetch(HOST + '/personalapitoken-service/personal-api/personal-api-key/token', { method: 'POST', headers: { Authorization: 'ApiKey ' + KEY, Accept: '*/*' } });
+  let r; for (let n = 0; ; n++) {
+    try { r = await fetch(HOST + '/personalapitoken-service/personal-api/personal-api-key/token', { method: 'POST', headers: { Authorization: 'ApiKey ' + KEY, Accept: '*/*' }, signal: AbortSignal.timeout(20000) }); } catch { r = null; }
+    if (r && r.status < 500 && r.status !== 429) break; if (n >= 3 || Date.now() - T0 > BUDGET * .7) throw new Stop(!r ? 'netz' : r.status === 429 ? 'limit' : 'garmin-' + r.status);
+    await sleep(4000 * 2 ** n * SLOW);
+  }
   if (r.status === 401 || r.status === 403 || r.status === 400) throw new Stop('schluessel'); if (!r.ok) throw new Stop('garmin-' + r.status);
   let t = (await r.text()).trim(); try { const j = JSON.parse(t); t = typeof j === 'string' ? j : j.access_token || j.accessToken || j.token; } catch { /* reiner Text */ }
   if (!t) throw new Stop('antwort'); token = t;
@@ -30,6 +34,8 @@ async function get(path, bin) {
     if (Date.now() - T0 > BUDGET) throw new Stop('zeit');
     const w = last + GAP - Date.now(); if (w > 0) await sleep(w); last = Date.now(); calls++;
     let r; try { r = await fetch(HOST + path, { headers: { Authorization: 'Bearer ' + token, Accept: '*/*' }, signal: AbortSignal.timeout(Math.max(1000, Math.min(30000, BUDGET + 15000 - (Date.now() - T0)))) }); } catch { if (n >= 3) throw new Stop('netz'); await sleep(2000 * 2 ** n); continue; }
+    /* Nur Name der Abfrage und Antwortcode, nie Inhalt: zeigt, welche Bereiche Garmin für dieses Konto liefert */
+    const nm = path.split('?')[0].replace(/\/\d[\d-]*/g, '').split('/').slice(-2).join('/'), z = zahl[nm] ||= {}; z[r.status] = (z[r.status] || 0) + 1;
     if (r.status === 204 || r.status === 404 || r.status === 400) return null;
     if (r.status === 401 && !renewed) { renewed = true; await login(); continue; }
     if (r.status === 401) throw new Stop('schluessel'); if (r.status === 403) return null;
@@ -49,7 +55,7 @@ const add = (d, n) => { const x = new Date(d + 'T12:00:00Z'); x.setUTCDate(x.get
 
 /* Ein Lauf. k: Dienstgeheimnis aus der Datenbank */
 const main = async (k: string, start: any) => {
-  T0 = Date.now(); calls = 0; token = ''; KEY = (Deno.env.get('GARMIN_API_KEY') || '').trim();
+  T0 = Date.now(); calls = 0; zahl = {}; token = ''; KEY = (Deno.env.get('GARMIN_API_KEY') || '').trim();
   let box: any[] = [], since0 = 0; const lies = (t: string | null, d: any) => { try { return t ? JSON.parse(t) : d; } catch { return d; } };
   const raus = async (st: any, ende: any) => { const t = JSON.stringify(st); if (!await rpc('vs_d_ablegen', { k, e: [...box, { p: 'garmin/stand.json', s: await gitSha(t), c: t }], ende })) throw new Error('Datenbank'); box = []; since0 = 0; }, save = (s: any) => raus(s, { voll: !!s.voll, code: s.code || null });
   const cfg = lies(start.pub, null), st = lies(start.stand, { v: 1 }), now = new Date().toISOString();
@@ -82,12 +88,15 @@ const main = async (k: string, start: any) => {
     for (let s = 0; s < 100; s += 20) if (await actsPage(s, add(today, -14)) < 20) break;
     for (let i = 0; i < 4; i++) await dayOf(add(today, -i));
     if (st.now !== today) { const o = { k: 'stand', v: 1, date: today, zones: await get('/biometric-service/heartRateZones/v2'), fit: await get(`/fitnessage-service/fitnessage/v2/${today}`), user: await get('/userprofile-service/userprofile/settings'), ziel: await get(`/goal-service/goal/user/effective/weightgoal/${add(today, -30)}/${today}`), arten: await get('/activity-service/activity/activityTypes/simple') }; if (o.zones || o.fit || o.user) await put(tag('stand'), o); st.now = today; }
+    /* Zuerst die letzten 35 Tage für die Vergleichswerte, dann alle Einheiten, dann der Rest des Jahres */
+    const tage = async (bis: string) => { while (!st.dayDone) { const d = st.dayTo || add(today, -4); if (d < since) { st.dayDone = true; break; } if (d < bis) break; await dayOf(d); st.dayTo = add(d, -1); } };
+    await tage(add(today, -35));
     while (!st.actDone) { const n = await actsPage(st.actPage || 0, actSince); if (n < 20) st.actDone = true; else st.actPage = (st.actPage || 0) + 20; }
-    while (!st.dayDone) { const d = st.dayTo || add(today, -4); if (d < since) { st.dayDone = true; break; } await dayOf(d); st.dayTo = add(d, -1); }
+    await tage('0');
   } catch (e: any) { code = e instanceof Stop ? e.message : 'fehler'; if (!(e instanceof Stop)) console.log('Unerwarteter Fehler:', e.name); }
   const keep = add(today, -10); for (const d of Object.keys(st.h)) if (d < keep) delete st.h[d]; st.a = st.a.slice(-3000);
   const ok = !code || code === 'zeit'; await save({ ...st, at: now, ok, code: ok ? null : code, voll: !!(st.dayDone && st.actDone) });
-  console.log(`${files} Dateien, ${calls} Abfragen${code ? ', Hinweis: ' + code : ''}`);
+  console.log(`${files} Dateien, ${calls} Abfragen${code ? ', Hinweis: ' + code : ''}`); console.log('Antworten: ' + JSON.stringify(zahl));
 };
 
 Deno.serve(async req => {

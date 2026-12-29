@@ -92,7 +92,7 @@ begin
   select * into i from vorstart.intern for update;
   if i.url is null or not exists (select 1 from vorstart.dateien where pfad = 'garmin/tresor-pub.json') then return false; end if;
   if i.lauf > now() - interval '170 seconds' or i.anstoss > now() - interval '60 seconds' then return false; end if;
-  if not sofort and i.stand_at is not null and i.stand_at > now() - (case when i.code is not null then interval '30 minutes' when i.voll then interval '2 hours' else interval '0' end) then return false; end if;
+  if not sofort and i.stand_at is not null and i.stand_at > now() - (case when i.code like 'garmin-%' or i.code in ('netz', 'fehler') then interval '3 minutes' when i.code is not null then interval '30 minutes' when i.voll then interval '2 hours' else interval '0' end) then return false; end if;
   update vorstart.intern set anstoss = now() where eins;
   perform net.http_post(url := i.url || '/functions/v1/garmin', headers := jsonb_build_object('Content-Type', 'application/json', 'x-vorstart', i.dienst), body := '{}'::jsonb);
   return true;
@@ -121,5 +121,5 @@ do $$ declare f text; begin
     elsif f like '%vs\_%' then execute format('grant execute on function %s to anon', f); end if;
   end loop;
 end $$;
-select cron.schedule('vorstart-garmin', '*/5 * * * *', 'select vorstart.anstossen(false)');
+select cron.schedule('vorstart-garmin', '*/2 * * * *', 'select vorstart.anstossen(false)');
 notify pgrst, 'reload schema';

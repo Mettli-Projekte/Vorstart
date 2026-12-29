@@ -176,7 +176,7 @@ async function round() {
     } else if (!vt) pushHead = true;
     inbox = new Map(tree.tree.filter(x => x.type === 'blob' && /^garmin\/in\/[0-9a-f]{40}\.bin$/.test(x.path)).map(x => [x.path.slice(10, -4), x.sha]));
     archive = new Map(tree.tree.filter(x => x.type === 'blob' && x.path.startsWith('garmin/archiv/')).map(x => [x.path.slice(14, -4), x.sha]));
-    const gs = tree.tree.find(x => x.path === 'garmin/stand.json'); if (gs && gs.sha !== gstSha) try { const b = await api(`${R}/blobs/${gs.sha}`), o = JSON.parse(dec.decode(un64(b.content))); gst = { at: o.at, ok: !!o.ok, code: o.code || null, voll: !!o.voll }; gstSha = gs.sha; } catch (e) { if (e.code === 'offline') throw e; }
+    const gs = tree.tree.find(x => x.path === 'garmin/stand.json'); if (gs && gs.sha !== gstSha) try { const b = await api(`${R}/blobs/${gs.sha}`), o = JSON.parse(dec.decode(un64(b.content))); gst = { at: o.at, ok: !!o.ok, code: o.code || null, voll: !!o.voll, bis: o.dayTo || null, akt: Array.isArray(o.a) ? o.a.length : null }; gstSha = gs.sha; } catch (e) { if (e.code === 'offline') throw e; }
     const rem = tree.tree.filter(x => x.type === 'blob' && /^d\/[0-9a-f]{64}$/.test(x.path)).map(x => ({ name: x.path.slice(2), sha: x.sha })), seen = new Set(rem.map(x => x.name));
     const need = rem.filter(x => { const r = recs.get(x.name); return !r || x.sha !== r.sha && x.sha !== r.base; }), got = await blobs(need), put = [], paths = [];
     await queue(async () => {

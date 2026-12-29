@@ -124,7 +124,7 @@ function parseFit(buf) {
   const dv = new DataView(buf);
   if (dv.byteLength < 14 || String.fromCharCode(dv.getUint8(8), dv.getUint8(9), dv.getUint8(10), dv.getUint8(11)) !== '.FIT') throw new Error('Keine gültige FIT-Datei');
   let p = dv.getUint8(0); const end = Math.min(dv.byteLength, p + dv.getUint32(4, true));
-  const defs = {}, recs = [], sess = []; let lastTs = 0;
+  const defs = {}, recs = [], sess = [], lens = [], sets = [], q = (v, k) => v != null ? v / k : null; let lastTs = 0;
   while (p < end) {
     const h = dv.getUint8(p++); let local, cts = null;
     if (h & 0x80) { local = (h >> 5) & 3; const o = h & 31; cts = lastTs + ((o - (lastTs & 31)) & 31); }
@@ -144,8 +144,9 @@ function parseFit(buf) {
     if (m[253] != null) lastTs = m[253]; else if (cts != null) { m[253] = cts; lastTs = cts; }
     if (d.num === 20) {
       const sp = m[73] != null ? m[73] : m[6], al = m[78] != null ? m[78] : m[2];
-      recs.push({ ts: m[253] + FIT_EPOCH, lat: m[0] != null ? m[0] * 180 / 2147483648 : null, lon: m[1] != null ? m[1] * 180 / 2147483648 : null, alt: al != null ? al / 5 - 500 : null, hr: m[3] != null ? m[3] : null, dist: m[5] != null ? m[5] / 100 : null, spd: sp != null ? sp / 1000 : null, pw: m[7] != null ? m[7] : null, cad: m[4] != null ? m[4] + (m[53] || 0) / 128 : null });
-    } else if (d.num === 18) sess.push(m);
+      recs.push({ ts: m[253] + FIT_EPOCH, lat: m[0] != null ? m[0] * 180 / 2147483648 : null, lon: m[1] != null ? m[1] * 180 / 2147483648 : null, alt: al != null ? al / 5 - 500 : null, hr: m[3] != null ? m[3] : null, dist: m[5] != null ? m[5] / 100 : null, spd: sp != null ? sp / 1000 : null, pw: m[7] != null ? m[7] : null, cad: m[4] != null ? m[4] + (m[53] || 0) / 128 : null,
+        tc: q(m[13], 1), vo: q(m[39], 10), ct: q(m[41], 10), stb: q(m[84], 100), vr: q(m[83], 100), sl: q(m[85], 10), re: m[108] != null ? m[108] / 100 : q(m[99], 1), core: q(m[139], 100), rp: m[30] != null && m[30] & 128 ? m[30] & 127 : null, te: m[43] != null || m[44] != null ? mean([m[43], m[44]].filter(x => x != null)) / 2 : null, ps: m[45] != null || m[46] != null ? mean([m[45], m[46]].filter(x => x != null)) / 2 : q(m[47], 2) });
+    } else if (d.num === 18) sess.push(m); else if (d.num === 101) lens.push(m); else if (d.num === 225) sets.push(m);
   }
   if (!sess.length && !recs.length) throw new Error('Die FIT-Datei enthält keine Aktivität');
   const out = [];
@@ -153,7 +154,9 @@ function parseFit(buf) {
     const t0 = s[2] != null ? s[2] + FIT_EPOCH : recs[0].ts, el = s[7] != null ? s[7] / 1000 : null;
     const sport = fitSport(s[5], s[6]); if (!sport) continue;
     const rs = sess.length > 1 && el ? recs.filter(r => r.ts >= t0 && r.ts <= t0 + el) : recs;
-    out.push(makeActivity(rs, { t0, sport, trail: s[6] === 3, tm: s[8] != null ? s[8] / 1000 : null, dist: s[9] != null ? s[9] / 100 : null, kcal: s[11], hr: s[16], hrMax: s[17], asc: s[22], pw: s[20], src: 'FIT-Datei' }));
+    out.push(makeActivity(rs, { t0, sport, trail: s[6] === 3, tm: s[8] != null ? s[8] / 1000 : null, dist: s[9] != null ? s[9] / 100 : null, kcal: s[11], hr: s[16], hrMax: s[17], asc: s[22], pw: s[20], src: 'FIT-Datei',
+      ses: { te: q(s[24], 10), ate: q(s[137], 10), tl: s[168] != null && s[168] > 0 ? s[168] / 65536 : null, tc: q(s[57], 1), tcx: q(s[58], 1), ct: q(s[91], 10), vo: q(s[89], 10), vr: q(s[132], 100), sl: q(s[134], 10), stb: q(s[133], 100), rp: s[37] != null && s[37] & 32768 ? (s[37] & 16383) / 100 : null, cad: q(s[18], 1), re: s[169] != null ? s[169] / 100 : q(s[147], 1), pool: s[44] != null ? s[44] / 100 : null },
+      lens: lens.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH <= t0 + el + 5)), sets }));
   }
   if (!out.length) throw new Error('Keine unterstützte Sportart in der Datei');
   return out;
@@ -224,6 +227,39 @@ function parseCsv(text) {
 
 /* ---------- Aktivität aus Rohdaten ---------- */
 const HIDE = 500; /* Meter um Start und Ziel ohne Koordinaten */
+/* Weitere Messwerte einer Einheit: Lauf-, Tret- und Schwimmtechnik, Temperatur, Atmung, Leistungsspitzen, Kraftsätze. Nur was die Datei enthält. */
+function more(act, m, A, per, mov) {
+  const S = m.ses || {}, R = (v, k = 1) => v == null || !Number.isFinite(v) ? null : Math.round(v * 10 ** k) / 10 ** k, ok = (v, a, b) => v != null && v >= a && v <= b ? v : null;
+  const avg = (k, lo, hi, f) => { let s = 0, t = 0; for (const x of A) { const v = x.q[k]; if (v != null && v >= lo && v <= hi && x.dt && (!f || f(x))) { s += v * x.dt; t += x.dt; } } return t >= 120 ? s / t : null; };
+  const put = (k, o) => { const z = Object.fromEntries(Object.entries(o).filter(x => x[1] != null)); if (Object.keys(z).length) act[k] = z; };
+  const tm = avg('tc', -30, 55), t = tm != null ? tm : ok(S.tc, -30, 55), tl = A.map(x => x.q.tc).filter(v => v != null && v < 60).sort((a, b) => a - b);
+  put('env', { t: R(t), max: tl.length ? tl[Math.floor(tl.length * .95)] : ok(S.tcx, -30, 60), core: R(avg('core', 34, 42), 2) });
+  put('eff', { te: R(ok(S.te, 0, 5)), ate: R(ok(S.ate, 0, 5)), tl: R(ok(S.tl, 1, 3000), 0), resp: R(avg('re', 5, 80) ?? ok(S.re, 5, 80)) });
+  if (m.sport === 'run') {
+    const run = x => x.v > 1.8 && x.q.ct > 120 && x.q.ct < 400, D = [['ct', 120, 400, 0], ['vo', 30, 200, 0], ['vr', 3, 20, 1], ['sl', 400, 2500, 0], ['stb', 35, 65, 1]], o = {};
+    for (const [k, a, b, n] of D) o[k] = R(avg(k, a, b, run) ?? (A.length ? null : ok(S[k], a, b)), n); if (o.ct != null) { let sv = 0, st = 0, sc = 0, tc = 0; for (const x of A) if (run(x)) { sv += x.v * x.dt; st += x.dt; if (x.cad > 60) { sc += x.cad * 2 * x.dt; tc += x.dt; } } if (st) { o.v = R(sv / st, 2); o.min = Math.round(st / 60); } if (tc) o.cad = Math.round(sc / tc); }
+    /* Technik unter Ermüdung: letztes gegen erstes Drittel, nur wenn das Tempo ähnlich blieb und es lang genug und flach war */
+    if (o.ct != null && mov >= 2700 && !((act.asc || 0) / ((act.dist || 1) / 1000) > 20)) { const w = (a, b) => { const f = x => run(x) && x.t >= a && x.t < b, v = (() => { let s = 0, t = 0; for (const x of A) if (f(x)) { s += x.v * x.dt; t += x.dt; } return t > 240 ? s / t : null; })(); return { v, ct: avg('ct', 120, 400, f), vr: avg('vr', 3, 20, f) }; }, a = w(300, mov / 3 + 200), b = w(mov * 2 / 3, mov); if (a.v && b.v && Math.abs(b.v / a.v - 1) < .04 && a.ct && b.ct) { o.dct = R((b.ct / a.ct - 1) * 100); if (a.vr && b.vr) o.dvr = R((b.vr / a.vr - 1) * 100); } }
+    put('dyn', o);
+  }
+  if (m.sport === 'bike') {
+    const on = x => x.cad > 20 && (x.pw == null || x.pw > 30); let sc = 0, tc = 0, tz = 0; for (const x of A) { if (x.cad != null) { if (x.cad > 20) { sc += x.cad * x.dt; tc += x.dt; } else tz += x.dt; } }
+    put('ped', { cad: tc > 120 ? Math.round(sc / tc) : ok(S.cad, 20, 200), roll: tc > 120 ? Math.round(tz / (tz + tc) * 100) : null, rp: R(avg('rp', 25, 75, on) ?? ok(S.rp, 25, 75)), te: R(avg('te', 1, 100, on), 0), ps: R(avg('ps', 1, 100, on), 0) });
+    if (per.length >= 60) { const P = [0]; for (const v of per) P.push(P[P.length - 1] + v); const o = {}; for (const w of [5, 60, 300, 1200, 3600]) if (per.length >= w) { let b = 0; for (let i = w; i < P.length; i++) b = Math.max(b, P[i] - P[i - w]); o[w] = Math.round(b / w); } if (o[5]) act.best = o; }
+  }
+  if (m.sport === 'swim' && m.lens && m.lens.length) {
+    const L = m.lens.filter(x => (x[12] == null || x[12] === 1) && x[5] > 0 && x[4] > 5000), T = x => x[4] / 1000; if (L.length >= 2) { const pool = ok(S.pool, 10, 100), sw = L.map(x => T(x) + x[5]), n = Math.floor(L.length / 3), ty = {}; for (const x of L) if (x[7] != null) ty[x[7]] = (ty[x[7]] || 0) + 1; const rest = m.lens.filter(x => x[12] === 0).reduce((s, x) => s + T(x), 0);
+      put('swim', { n: L.length, pool, str: R(mean(L.map(x => x[5]))), swolf: Math.round(mean(sw)), rate: R(L.reduce((s, x) => s + x[5], 0) / L.reduce((s, x) => s + T(x), 0) * 60), dps: pool ? R(pool * L.length / L.reduce((s, x) => s + x[5], 0), 2) : null, p100: pool ? Math.round(L.reduce((s, x) => s + T(x), 0) / (pool * L.length) * 100) : null, dsw: n >= 4 ? R(mean(sw.slice(-n)) - mean(sw.slice(0, n))) : null, rest: Math.round(rest) || null, ty: +(Object.entries(ty).sort((a, b) => b[1] - a[1])[0] || [])[0] }); if (act.swim && Number.isNaN(act.swim.ty)) delete act.swim.ty; }
+  }
+  if (m.sport === 'strength' && m.sets && m.sets.length) { const L = m.sets.filter(x => x[5] === 1 && (x[3] || x[0])).slice(0, 80).map(x => ({ r: x[3] || null, kg: x[4] ? R(x[4] / 16) : null, s: x[0] ? Math.round(x[0] / 1000) : null, c: x[7] != null && x[7] < 200 ? x[7] : null })); if (L.length) { act.sets = L; const v = L.reduce((s, x) => s + (x.r || 0) * (x.kg || 0), 0); if (v) act.tonn = Math.round(v); } }
+}
+/* Üblicher Wert bei gleichem Tempo: Gerade durch die eigenen früheren Läufe. Erst ab 8 Läufen, sonst null. */
+function atPace(k, a, acts, days = 120) {
+  if (!a.dyn || a.dyn[k] == null || !a.dyn.v) return null; const L = acts.filter(b => b !== a && b.dyn && b.dyn[k] != null && b.dyn.v && b.t0 < a.t0 && diff(b.date, a.date) <= days && !!b.trail === !!a.trail); if (L.length < 8) return { n: L.length };
+  const x = L.map(b => b.dyn.v), y = L.map(b => b.dyn[k]), mx = mean(x), my = mean(y); let u = 0, w = 0; x.forEach((v, i) => { u += (v - mx) * (y[i] - my); w += (v - mx) ** 2; }); const sl = w / x.length > .01 ? u / w : 0, f = v => my + sl * (clamp(v, Math.min(...x), Math.max(...x)) - mx), se = Math.sqrt(y.reduce((s, v, i) => s + (v - f(x[i])) ** 2, 0) / (L.length - 2)), e = f(a.dyn.v); return { n: L.length, e, se, d: a.dyn[k] - e, z: (a.dyn[k] - e) / Math.max(se, Math.abs(e) * .005) };
+}
+/* Hitzetage: Ausdauereinheiten ab 45 min, bei denen der Uhrensensor im Mittel mindestens 27 °C zeigte (liegt durch Hautwärme meist über der Luft) */
+const heatDays = (acts, t, n = 14) => [...new Set(acts.filter(a => a.env && a.env.t >= 27 && a.min >= 45 && ['run', 'bike'].includes(a.sport) && a.date <= t && diff(a.date, t) < n).map(a => a.date))];
 function makeActivity(recs, m) {
   recs = recs.filter(r => Number.isFinite(r.ts)).sort((a, b) => a.ts - b.ts);
   const act = { id: 'a' + Math.round(m.t0) + m.sport, date: iso(new Date(m.t0 * 1000)), t0: Math.round(m.t0), sport: m.sport, trail: !!m.trail, title: m.title || '', src: m.src };
@@ -238,7 +274,7 @@ function makeActivity(recs, m) {
     const v = b.spd != null ? b.spd : dt ? dd / dt : 0;
     if (b.alt != null) { if (lastAlt == null) lastAlt = b.alt; else if (Math.abs(b.alt - lastAlt) >= 3) { if (b.alt > lastAlt) { asc += b.alt - lastAlt; sAsc += b.alt - lastAlt; } lastAlt = b.alt; } }
     if (b.pw != null) for (let k = 0; k < dt; k++) per.push(b.pw);
-    A.push({ t: mov, d: D, dt, dd, hr: b.hr, v, alt: b.alt, pw: b.pw, lat: b.lat, lon: b.lon, cad: b.cad });
+    A.push({ t: mov, d: D, dt, dd, hr: b.hr, v, alt: b.alt, pw: b.pw, lat: b.lat, lon: b.lon, cad: b.cad, q: b });
     sT += dt; if (b.hr) { sHr += b.hr * dt; sHrT += dt; }
     if (D >= next) { splits.push({ t: Math.round(sT), hr: sHrT ? Math.round(sHr / sHrT) : null, asc: Math.round(sAsc), m: step }); sT = sHr = sHrT = sAsc = 0; next += step; if (D >= next) next = Math.floor(D / step) * step + step; }
     lastD = Math.max(lastD, D); total = lastD;
@@ -265,6 +301,7 @@ function makeActivity(recs, m) {
     for (const x of A) { if (x.alt == null) continue; if (!a) { a = x; t = 0; continue; } t += x.dt; const L = x.d - a.d; if (L < 60) continue; const h = x.alt - a.alt, g = h / L; if (h < -1) desc -= h; if (g <= -.05) dh += t; if (g >= .05) up += t; eq += L * C(g) / 3.6; seg += L; a = x; t = 0; }
     if (seg > total * .8) { act.desc = Math.round(desc); act.dh = Math.round(dh / 6) / 10; act.up = Math.round(up / 6) / 10; act.eq = Math.round(eq / seg * total); if (act.asc / (total / 1000) > 20) { delete act.drift; delete act.driftBy; } /* Höhenprofil verfälscht die Drift */ }
   }
+  more(act, m, A, per, mov);
   /* Running Impact: Strecke nach Tempo (Stufen zu 0,2 m/s), schon mit dem Steigungsfaktor gewichtet. Das Tempo wird erst bei der Anzeige bewertet. */
   if (m.sport === 'run' && A.length > 20 && total > 300) {
     const b = {}; let a = A[0], t = 0, w = 0, dk = 0, uk = 0, cs = 0, ct = 0;
@@ -389,11 +426,13 @@ const dec = (x, n = 1) => x.toFixed(n).replace('.', ',');
 function verdict(a, acts, p, planned) {
   const F = [], S = [], V = [], z = zones(a, p), sim = similar(a, acts);
   if (planned) { const q = a.min / planned.min; F.push(`${Math.round(a.min)} min bei ${planned.min} min geplant (${Math.round(q * 100)} %).`); if (q >= .9 && q <= 1.1) S.push('Dauer wie geplant getroffen.'); else if (q > 1.2) S.push('Deutlich länger als geplant. Die Folgetage nicht zusätzlich steigern.'); else if (q < .8) S.push('Kürzer als geplant. Nicht nachholen, sondern normal weitermachen.'); }
-  if (a.drift != null) { F.push(`Puls-Drift ${dec(a.drift)} % (${a.driftBy} je Herzschlag, zweite gegen erste Hälfte).`); if (Math.abs(a.drift) < 5) S.push('Drift unter 5 %: Das Tempo war für diese Dauer gut verträglich.'); else if (a.drift >= 5) { S.push('Drift über 5 %: In der zweiten Hälfte war mehr Puls für das gleiche Tempo nötig.'); V.push('Mögliche Ursachen sind Hitze, Trinkmenge, Höhenprofil oder ein zu schneller Beginn.'); } }
+  if (a.drift != null) { F.push(`Puls-Drift ${dec(a.drift)} % (${a.driftBy} je Herzschlag, zweite gegen erste Hälfte).`); if (Math.abs(a.drift) < 5) S.push('Drift unter 5 %: Das Tempo war für diese Dauer gut verträglich.'); else if (a.drift >= 5) { S.push('Drift über 5 %: In der zweiten Hälfte war mehr Puls für das gleiche Tempo nötig.'); V.push(a.env && a.env.t >= 27 ? `Die Uhr zeigte im Mittel ${dec(a.env.t, 0)} °C. Wärme ist hier eine naheliegende Ursache.` : 'Mögliche Ursachen sind Hitze, Trinkmenge, Höhenprofil oder ein zu schneller Beginn.'); } }
   if (z) { const t = z.reduce((x, y) => x + y, 0), lo = (z[0] + z[1]) / t; F.push(`${Math.round(lo * 100)} % der Zeit in Zone 1 und 2.`); if (planned && planned.IF < .72) S.push(lo >= .75 ? 'Locker geblieben wie gedacht.' : 'Für eine lockere Einheit zu intensiv. Beim nächsten Mal früher bremsen.'); }
   if (a.sport === 'run' && a.dist) { const L = longestRun(acts.filter(b => b.t0 < a.t0), a.date, 'dist', a.id); if (L) { const q = (a.dist / L - 1) * 100; if (q > 10) { F.push(`${Math.round(q)} % länger als dein längster Lauf der letzten 30 Tage (${dec(L / 1000)} km).`); S.push('Über der 10-%-Marke. In einer Studie mit 5205 Läufern war das mit mehr Überlastungsverletzungen verbunden. Nächsten langen Lauf nicht weiter steigern.'); } } }
   if (planned && planned.ctrl && a.hist && p.lthr) { const e = Object.entries(a.hist), T = e.reduce((s, x) => s + x[1], 0), o = e.reduce((s, x) => s + (+x[0] > p.lthr ? x[1] : 0), 0), q = Math.round(o / T * 100); F.push(`${q} % der Zeit über dem Schwellenpuls.`); S.push(q > 10 ? 'Zu hart für eine kontrollierte Schwelleneinheit. Nächstes Mal die ersten Wiederholungen langsamer.' : 'Gut kontrolliert, genau darum geht es bei dieser Einheit.'); }
   if (a.sport === 'run' && a.dist) { const sp = impactSpike(a, acts, p), i = impact(a, p); if (i && i.full && sp && sp.pct > 10 && i.v >= 6 && !F.some(x => /längster Lauf/.test(x))) { F.push(`Running Impact ${dec(i.v)} km, ${Math.round(sp.pct)} % über dem höchsten Einzelwert der letzten 30 Tage.`); S.push('Mechanisch deutlich fordernder als gewohnt. Plane die nächsten ein bis zwei Tage stoßarm, zum Beispiel Rad oder Schwimmen (Faustregel).'); } }
+  if (a.dyn && a.dyn.dct != null) { F.push(`Bodenkontaktzeit im letzten Drittel ${a.dyn.dct >= 0 ? '+' : ''}${dec(a.dyn.dct)} % gegenüber dem ersten, bei ähnlichem Tempo.`); if (a.dyn.dct >= 4) V.push('Längerer Bodenkontakt bei gleichem Tempo kann ein Zeichen müder Beine sein. Ein einzelner Lauf sagt darüber wenig.'); }
+  { const q = atPace('ct', a, acts); if (q && q.e && Math.abs(q.z) > 2) { F.push(`Bodenkontaktzeit ${a.dyn.ct} ms, bei diesem Tempo sind für dich ${dec(q.e, 0)} ms üblich.`); V.push('Mögliche Gründe: andere Schuhe, anderer Untergrund, Müdigkeit oder ein Wechsel zwischen Uhr und Brustgurt als Messquelle.'); } }
   if (a.dh > 5) { const old = acts.filter(b => b.t0 < a.t0 && b.dh && diff(b.date, a.date) <= 30).map(b => b.dh), M = old.length ? Math.max(...old) : null; F.push(`${dec(a.dh, 0)} min bergab bei mindestens 5 % Gefälle, ${a.desc} m Abstieg.`); if (M == null) V.push('Erster erfasster Bergab-Reiz seit 30 Tagen: Muskelkater in den nächsten zwei Tagen wäre normal.'); else if (a.dh > M * 1.5 && a.dh > 10) S.push('Deutlich mehr Bergablaufen als zuletzt. Plane bis zum nächsten harten Lauf zwei bis drei lockere Tage ein (Faustregel).'); }
   if (sim.length >= 2 && a.dist && a.hr) {
     const ef = x => x.dist && x.hr ? (x.eq || x.dist) / x.min / x.hr : null, m = mean(sim.map(ef).filter(Boolean));
@@ -406,5 +445,5 @@ function verdict(a, acts, p, planned) {
 /* Geschätztes Maximum nach Epley: Gewicht × (1 + Wiederholungen ÷ 30) */
 const oneRm = (kg, reps) => reps === 1 ? kg : kg * (1 + reps / 30);
 
-root.Core = { oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
+root.Core = { atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -120,33 +120,54 @@ function buildPlan(prof) {
 /* ---------- FIT ---------- */
 const FIT_EPOCH = 631065600;
 const BT = { 0: [1, 'getUint8', 255], 1: [1, 'getInt8', 127], 2: [1, 'getUint8', 255], 0x83: [2, 'getInt16', 32767], 0x84: [2, 'getUint16', 65535], 0x85: [4, 'getInt32', 2147483647], 0x86: [4, 'getUint32', 4294967295], 0x88: [4, 'getFloat32', null], 0x89: [8, 'getFloat64', null], 0x0a: [1, 'getUint8', 0], 0x8b: [2, 'getUint16', 0], 0x8c: [4, 'getUint32', 0], 0x0d: [1, 'getUint8', 255] };
-function parseFit(buf) {
+/* Alle Nachrichten der Datei der Reihe nach. m: erster Wert je Feld, m._: ganze Listen und Texte, m.$: Felder von Zusatzgeräten */
+function* fitMsgs(buf) {
   const dv = new DataView(buf);
   if (dv.byteLength < 14 || String.fromCharCode(dv.getUint8(8), dv.getUint8(9), dv.getUint8(10), dv.getUint8(11)) !== '.FIT') throw new Error('Keine gültige FIT-Datei');
-  let p = dv.getUint8(0); const end = Math.min(dv.byteLength, p + dv.getUint32(4, true));
-  const defs = {}, recs = [], sess = [], lens = [], sets = [], q = (v, k) => v != null ? v / k : null; let lastTs = 0;
+  let p = dv.getUint8(0); const end = Math.min(dv.byteLength, p + dv.getUint32(4, true)), defs = {}, dname = {}; let lastTs = 0;
+  const rd = (q, size, type, le) => { if (type === 7) { let t = ''; const u = new Uint8Array(buf, q, size), z = u.indexOf(0); t = new TextDecoder().decode(z < 0 ? u : u.subarray(0, z)); return t ? [t] : []; } const b = BT[type]; if (!b || size < b[0]) return []; const l = []; for (let k = 0; k + b[0] <= size; k += b[0]) { const v = dv[b[1]](q + k, le); l.push(v !== b[2] && Number.isFinite(v) ? v : null); } return l; };
   while (p < end) {
     const h = dv.getUint8(p++); let local, cts = null;
     if (h & 0x80) { local = (h >> 5) & 3; const o = h & 31; cts = lastTs + ((o - (lastTs & 31)) & 31); }
     else if (h & 0x40) {
       const le = dv.getUint8(p + 1) === 0, num = dv.getUint16(p + 2, le), nf = dv.getUint8(p + 4); p += 5;
       const f = []; for (let k = 0; k < nf; k++, p += 3) f.push([dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2)]);
-      let dev = 0; if (h & 0x20) { const nd = dv.getUint8(p++); for (let k = 0; k < nd; k++, p += 3) dev += dv.getUint8(p + 1); }
+      const dev = []; if (h & 0x20) { const nd = dv.getUint8(p++); for (let k = 0; k < nd; k++, p += 3) dev.push([dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2)]); }
       defs[h & 15] = { le, num, f, dev }; continue;
     } else local = h & 15;
     const d = defs[local]; if (!d) throw new Error('FIT-Datei beschädigt');
     const m = {};
-    for (const [id, size, type] of d.f) {
-      const b = BT[type]; if (b && size >= b[0]) { const v = dv[b[1]](p, d.le); if (v !== b[2] && Number.isFinite(v)) m[id] = v; }
-      p += size;
-    }
-    p += d.dev;
+    for (const [id, size, type] of d.f) { const l = rd(p, size, type, d.le), v = l.find(x => x != null); if (v != null) { if (typeof v === 'number' && l[0] != null) m[id] = l[0]; if (l.length > 1 || typeof v === 'string') (m._ ||= {})[id] = typeof v === 'string' ? v : l; } p += size; }
+    for (const [id, size, di] of d.dev) { const f = dname[di + '/' + id], l = f ? rd(p, size, f.t, d.le).filter(x => x != null) : []; if (l.length) (m.$ ||= {})[f.n + (f.u ? ' (' + f.u + ')' : '')] = typeof l[0] === 'number' ? l[0] / (f.s || 1) - (f.o || 0) : l[0]; p += size; }
+    if (d.num === 206 && m._ && m._[3]) dname[m[0] + '/' + m[1]] = { t: m[2], n: m._[3], u: m._[8], s: m[6], o: m[7] };
     if (m[253] != null) lastTs = m[253]; else if (cts != null) { m[253] = cts; lastTs = cts; }
+    yield { num: d.num, m };
+  }
+}
+/* Originaldatei vollständig als Tabelle: { Nachricht: [{Feld: Wert}] } */
+function fitAll(buf) {
+  const P = root.FitP || {}, out = {};
+  for (const { num, m } of fitMsgs(buf)) { const d = P[num], k = d ? d[0] : 'unbekannt_' + num, o = {}; for (const [id, v0] of Object.entries(m)) { if (id === '_' || id === '$') continue; const f = d && d[1][id], [n, sc, of] = f ? f.split('|') : ['feld_' + id], g = x => x == null ? null : id === '253' || /Time$/.test(n) && x > 6e8 ? new Date((x + FIT_EPOCH) * 1000).toISOString() : /Lat$|Long$|Lat[A-Z]|Long[A-Z]/.test(n) && Math.abs(x) > 1000 ? Math.round(x * 180 / 2147483648 * 1e5) / 1e5 : sc ? Math.round((x / sc - (of || 0)) * 1000) / 1000 : x; o[id === '253' ? 'timestamp' : n] = m._ && Array.isArray(m._[id]) ? m._[id].map(g) : g(v0); } if (m._) for (const [id, v] of Object.entries(m._)) if (typeof v === 'string') o[(d && d[1][id] || 'feld_' + id).split('|')[0]] = v; if (m.$) Object.assign(o, m.$); (out[k] ||= []).push(o); }
+  return out;
+}
+/* DFA alpha 1 aus Herzschlagabständen: 2-Minuten-Fenster, Fenstergrößen 4–16 Schläge */
+function dfa1(rr) { const n = rr.length, mu = mean(rr), y = []; let c = 0; for (const v of rr) y.push(c += v - mu); const X = [], Y = []; for (let w = 4; w <= 16; w++) { let sum = 0, k = 0; for (let i = 0; i + w <= n; i += w) { let sx = 0, sy = 0, sxy = 0, sxx = 0; for (let j = 0; j < w; j++) { sx += j; sy += y[i + j]; sxy += j * y[i + j]; sxx += j * j; } const b = (w * sxy - sx * sy) / (w * sxx - sx * sx), a = (sy - b * sx) / w; for (let j = 0; j < w; j++) sum += (y[i + j] - a - b * j) ** 2; k += w; } X.push(Math.log(w)); Y.push(Math.log(Math.sqrt(sum / k) || 1e-9)); } const mx = mean(X), my = mean(Y); return X.reduce((q, v, i) => q + (v - mx) * (Y[i] - my), 0) / X.reduce((q, v) => q + (v - mx) ** 2, 0); }
+function rrState(rr) {
+  if (!rr || rr.length < 600) return null; const W = []; let i = 0, t = 0; const T = rr.map(v => t += v);
+  for (let s = 0; s + 120 <= T[T.length - 1]; s += 60) { while (i < T.length && T[i] < s) i++; const l = []; let bad = 0; for (let k = i; k < T.length && T[k] < s + 120; k++) { const q = l.length ? mean(l.slice(-5)) : rr[k]; if (rr[k] < .27 || rr[k] > 1.8 || Math.abs(rr[k] / q - 1) > .1 && l.length > 5) bad++; else l.push(rr[k]); } if (l.length < 100 || bad / (l.length + bad) > .05) continue; W.push([60 / mean(l), dfa1(l)]); }
+  if (W.length < 5) return { n: W.length }; const x = W.map(w => w[1]), h = W.map(w => w[0]), mx = mean(x), mh = mean(h), sxx = x.reduce((q, v) => q + (v - mx) ** 2, 0), shh = h.reduce((q, v) => q + (v - mh) ** 2, 0), sxh = x.reduce((q, v, k) => q + (v - mx) * (h[k] - mh), 0), rc = sxh / Math.sqrt(sxx * shh || 1), b = sxh / (shh || 1), at = mh + (.75 - mx) / (b || 1), R = v => Math.round(v * 100) / 100;
+  return { n: W.length, a: R(mx), r: R(rc), thr: W.length >= 12 && rc < -.7 && Math.min(...x) < .7 && Math.max(...x) > .85 && at > Math.min(...h) && at < Math.max(...h) ? Math.round(at) : null };
+}
+function parseFit(buf) {
+  const recs = [], sess = [], lens = [], sets = [], laps = [], rr = [], X = {}, q = (v, k) => v != null ? v / k : null;
+  for (const { num, m } of fitMsgs(buf)) {
+    const d = { num };
     if (d.num === 20) {
       const sp = m[73] != null ? m[73] : m[6], al = m[78] != null ? m[78] : m[2];
       recs.push({ ts: m[253] + FIT_EPOCH, lat: m[0] != null ? m[0] * 180 / 2147483648 : null, lon: m[1] != null ? m[1] * 180 / 2147483648 : null, alt: al != null ? al / 5 - 500 : null, hr: m[3] != null ? m[3] : null, dist: m[5] != null ? m[5] / 100 : null, spd: sp != null ? sp / 1000 : null, pw: m[7] != null ? m[7] : null, cad: m[4] != null ? m[4] + (m[53] || 0) / 128 : null,
         tc: q(m[13], 1), vo: q(m[39], 10), ct: q(m[41], 10), stb: q(m[84], 100), vr: q(m[83], 100), sl: q(m[85], 10), re: m[108] != null ? m[108] / 100 : q(m[99], 1), core: q(m[139], 100), rp: m[30] != null && m[30] & 128 ? m[30] & 127 : null, te: m[43] != null || m[44] != null ? mean([m[43], m[44]].filter(x => x != null)) / 2 : null, ps: m[45] != null || m[46] != null ? mean([m[45], m[46]].filter(x => x != null)) / 2 : q(m[47], 2) });
-    } else if (d.num === 18) sess.push(m); else if (d.num === 101) lens.push(m); else if (d.num === 225) sets.push(m);
+    } else if (d.num === 18) sess.push(m); else if (d.num === 101) lens.push(m); else if (d.num === 225) sets.push(m); else if (d.num === 19) laps.push(m); else if (d.num === 78) rr.push(...(m._ && Array.isArray(m._[0]) ? m._[0] : [m[0]]).filter(v => v != null).map(v => v / 1000));
+    else if (d.num === 128) X.wx ||= m; else if (d.num === 7) X.zt = m; else if (d.num === 216 && (m[0] === 18 || !X.tz)) X.tz = m; else if (d.num === 229) X.met = m;
   }
   if (!sess.length && !recs.length) throw new Error('Die FIT-Datei enthält keine Aktivität');
   const out = [];
@@ -156,6 +177,7 @@ function parseFit(buf) {
     const rs = sess.length > 1 && el ? recs.filter(r => r.ts >= t0 && r.ts <= t0 + el) : recs;
     out.push(makeActivity(rs, { t0, sport, trail: s[6] === 3, tm: s[8] != null ? s[8] / 1000 : null, dist: s[9] != null ? s[9] / 100 : null, kcal: s[11], hr: s[16], hrMax: s[17], asc: s[22], pw: s[20], src: 'FIT-Datei',
       ses: { te: q(s[24], 10), ate: q(s[137], 10), tl: s[168] != null && s[168] > 0 ? s[168] / 65536 : null, tc: q(s[57], 1), tcx: q(s[58], 1), ct: q(s[91], 10), vo: q(s[89], 10), vr: q(s[132], 100), sl: q(s[134], 10), stb: q(s[133], 100), rp: s[37] != null && s[37] & 32768 ? (s[37] & 16383) / 100 : null, cad: q(s[18], 1), re: s[169] != null ? s[169] / 100 : q(s[147], 1), pool: s[44] != null ? s[44] / 100 : null },
+      rr: sess.length > 1 ? null : rr, x: X, all: s, laps: laps.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH < t0 + el - 1)),
       lens: lens.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH <= t0 + el + 5)), sets }));
   }
   if (!out.length) throw new Error('Keine unterstützte Sportart in der Datei');
@@ -233,6 +255,11 @@ function more(act, m, A, per, mov) {
   const avg = (k, lo, hi, f) => { let s = 0, t = 0; for (const x of A) { const v = x.q[k]; if (v != null && v >= lo && v <= hi && x.dt && (!f || f(x))) { s += v * x.dt; t += x.dt; } } return t >= 120 ? s / t : null; };
   const put = (k, o) => { const z = Object.fromEntries(Object.entries(o).filter(x => x[1] != null)); if (Object.keys(z).length) act[k] = z; };
   const tm = avg('tc', -30, 55), t = tm != null ? tm : ok(S.tc, -30, 55), tl = A.map(x => x.q.tc).filter(v => v != null && v < 60).sort((a, b) => a - b);
+  const z = m.x || {}, w = z.wx, tz = z.tz || {}, zt = z.zt || {}; if (w && w[1] != null) put('wx', { t: ok(w[1], -40, 60), f: ok(w[6], -60, 70), h: ok(w[7], 0, 100), w: w[4] != null ? R(w[4] / 1000 * 3.6, 0) : null, d: ok(w[3], 0, 360) });
+  put('thr', { hr: ok(tz[13] ?? zt[2], 80, 230), max: ok(tz[11] ?? zt[1], 100, 240), rest: ok(tz[12], 25, 120), ftp: ok(tz[15] ?? zt[3], 50, 600), vo2: z.met && z.met[2] ? ok(R(z.met[2] / 10), 15, 95) : null });
+  const L0 = (m.laps || []).slice(0, 120); if (L0.length > 1 || L0.length === 1 && L0[0][23] != null && L0[0][23] !== 0) act.laps = L0.map(x => Object.fromEntries(Object.entries({ t: x[8] != null ? R(x[8] / 1000, 0) : null, m: x[9] != null ? R(x[9] / 100, 0) : null, hr: x[15], hrx: x[16], pw: x[19], np: x[33], as: x[21], ds: x[22], i: x[23], cad: x[17] != null ? m.sport === 'run' ? x[17] * 2 : x[17] : null, ct: x[79] != null ? R(x[79] / 10, 0) : null, vr: x[118] != null ? R(x[118] / 100) : null, sw: x[73], s: x[71] }).filter(q => q[1] != null)));
+  const dfa = rrState(m.rr); if (dfa) act.dfa = dfa;
+  if (m.all && root.FitP && root.FitP[18]) { const F = root.FitP[18][1], o = {}; for (const [id, v] of Object.entries(m.all)) { const f = F[id]; if (id === '_' || typeof v !== 'number' || !f && id !== '$') continue; const [n, sc, of] = f.split('|'); if (/time$|timestamp|Lat|Long|index|event|sport|trigger|zone|group|message|Position$/i.test(n) && !/totalTimer|totalElapsed|totalMoving|timeStanding/i.test(n)) continue; const y = v / (+sc || 1) - (+of || 0); if (Number.isFinite(y)) o[n] = R(y, 2); } if (m.all.$) for (const [k, v] of Object.entries(m.all.$)) if (typeof v === 'number') o[k] = R(v, 2); if (Object.keys(o).length) act.alle = o; }
   put('env', { t: R(t), max: tl.length ? tl[Math.floor(tl.length * .95)] : ok(S.tcx, -30, 60), core: R(avg('core', 34, 42), 2) });
   put('eff', { te: R(ok(S.te, 0, 5)), ate: R(ok(S.ate, 0, 5)), tl: R(ok(S.tl, 1, 3000), 0), resp: R(avg('re', 5, 80) ?? ok(S.re, 5, 80)) });
   if (m.sport === 'run') {
@@ -310,12 +337,12 @@ function makeActivity(recs, m) {
   }
   let stream = null;
   if (A.length > 20) {
-    const n = Math.min(300, A.length), k = A.length / n; stream = { t: [], hr: [], v: [], alt: [], pw: [], lat: [], lon: [] };
+    const n = Math.min(300, A.length), k = A.length / n; stream = { t: [], hr: [], v: [], alt: [], pw: [], cad: [], ct: [], vr: [], tc: [], re: [], lat: [], lon: [] };
     const fx = recs.filter(r => r.lat != null), f = fx[0], l = fx[fx.length - 1];
     for (let i = 0; i < n; i++) {
       const s = A.slice(Math.floor(i * k), Math.max(Math.floor(i * k) + 1, Math.floor((i + 1) * k))), g = key => { const z = s.map(x => x[key]).filter(x => x != null); return z.length ? mean(z) : null; };
       const T = s.reduce((q, x) => q + x.dt, 0), z = s[Math.floor(s.length / 2)], r = (x, q) => x == null ? null : Math.round(x * q) / q;
-      stream.t.push(Math.round(z.t)); stream.hr.push(r(g('hr'), 1)); stream.v.push(T ? r(s.reduce((q, x) => q + x.dd, 0) / T, 100) : 0); stream.alt.push(r(g('alt'), 1)); stream.pw.push(r(g('pw'), 1));
+      stream.t.push(Math.round(z.t)); stream.hr.push(r(g('hr'), 1)); stream.v.push(T ? r(s.reduce((q, x) => q + x.dd, 0) / T, 100) : 0); stream.alt.push(r(g('alt'), 1)); stream.pw.push(r(g('pw'), 1)); const gq = (k, a, b) => { const y = s.map(x => x.q[k]).filter(v => v != null && v >= a && v <= b); return y.length ? mean(y) : null; }, cd = s.map(x => x.cad).filter(v => v > 0); stream.cad.push(cd.length ? r(mean(cd) * (m.sport === 'run' ? 2 : 1), 1) : null); stream.ct.push(m.sport === 'run' ? r(gq('ct', 120, 400), 1) : null); stream.vr.push(m.sport === 'run' ? r(gq('vr', 3, 20), 10) : null); stream.tc.push(r(gq('tc', -30, 60), 1)); stream.re.push(r(gq('re', 5, 80), 1));
       const ok = z.lat != null && hav(f.lat, f.lon, z.lat, z.lon) > HIDE && hav(l.lat, l.lon, z.lat, z.lon) > HIDE;
       stream.lat.push(ok ? r(z.lat, 1e5) : null); stream.lon.push(ok ? r(z.lon, 1e5) : null);
     }
@@ -445,5 +472,5 @@ function verdict(a, acts, p, planned) {
 /* Geschätztes Maximum nach Epley: Gewicht × (1 + Wiederholungen ÷ 30) */
 const oneRm = (kg, reps) => reps === 1 ? kg : kg * (1 + reps / 30);
 
-root.Core = { atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
+root.Core = { fitAll, fitMsgs, dfa1, atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
 })(typeof window !== 'undefined' ? window : globalThis);

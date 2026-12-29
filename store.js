@@ -110,7 +110,7 @@ async function sync() {
 /* ---------- Garmin-Eingang ----------
    Das Programm im Datenrepo verschlüsselt mit unserem öffentlichen Schlüssel. Der private liegt nur im Tresor. */
 const GKEY = `data/users/${ME}/geheim/garmin`, GPUB = 'garmin/tresor-pub.json';
-let inbox = new Map(), kill = new Map(), boxing = false, gst = null, gstSha = null, bad = 0;
+let archive = null, inbox = new Map(), kill = new Map(), boxing = false, gst = null, gstSha = null, bad = 0;
 async function unseal(jwk, kid, name, txt) {
   const u = un64(txt); if (u[0] !== 1 || u.length < 95) throw err('Unbekanntes Format');
   const ep = u.slice(1, 66), iv = u.slice(66, 78), k0 = await sub.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']), pub = await sub.importKey('raw', ep, { name: 'ECDH', namedCurve: 'P-256' }, false, []), z = await sub.deriveBits({ name: 'ECDH', public: pub }, k0, 256);
@@ -123,7 +123,7 @@ async function empty() {
     for (;;) {
       const all = [...inbox].filter(([n, sha]) => kill.get(n) !== sha), part = all.slice(0, 8).map(([name, sha]) => ({ name, sha })); if (!part.length) break;
       say(`Lese Garmin-Daten, noch ${all.length} …`); const got = await blobs(part), list = [];
-      for (const p of part) try { list.push(await unseal(x.d.jwk, x.d.kid, p.name, got.get(p.name))); } catch (e) { bad++; }
+      for (const p of part) try { const o = await unseal(x.d.jwk, x.d.kid, p.name, got.get(p.name)); o._roh = p.name; list.push(o); } catch (e) { bad++; }
       await Vault.onbox(list); for (const p of part) kill.set(p.name, p.sha); done += list.length;
       if (done % 64 === 0) { boxing = false; await sync(); return; }
     }
@@ -143,6 +143,7 @@ async function round() {
       if (h.rev > V.rev) { V = h; await store('meta', [['vault', V]]); } else if (h.rev < V.rev) pushHead = true;
     } else if (!vt) pushHead = true;
     inbox = new Map(tree.tree.filter(x => x.type === 'blob' && /^garmin\/in\/[0-9a-f]{40}\.bin$/.test(x.path)).map(x => [x.path.slice(10, -4), x.sha]));
+    archive = new Map(tree.tree.filter(x => x.type === 'blob' && x.path.startsWith('garmin/archiv/')).map(x => [x.path.slice(14, -4), x.sha]));
     const gs = tree.tree.find(x => x.path === 'garmin/stand.json'); if (gs && gs.sha !== gstSha) try { const b = await api(`${R}/blobs/${gs.sha}`), o = JSON.parse(dec.decode(un64(b.content))); gst = { at: o.at, ok: !!o.ok, code: o.code || null, voll: !!o.voll }; gstSha = gs.sha; } catch (e) { if (e.code === 'offline') throw e; }
     const rem = tree.tree.filter(x => x.type === 'blob' && /^d\/[0-9a-f]{64}$/.test(x.path)).map(x => ({ name: x.path.slice(2), sha: x.sha })), seen = new Set(rem.map(x => x.name));
     const need = rem.filter(x => { const r = recs.get(x.name); return !r || x.sha !== r.sha && x.sha !== r.base; }), got = await blobs(need), put = [], paths = [];
@@ -167,12 +168,13 @@ async function round() {
   const gone = [...kill].filter(([n, sha]) => inbox.get(n) === sha).map(x => x[0]);
   if (!out.length && !pushHead && !gone.length) { cfg.last = inbox.size ? null : head; await saveCfg(); return true; }
   const ent = out.map(x => ({ path: 'd/' + x[0], mode: '100644', type: 'blob', content: x[1] })); if (pushHead) ent.push({ path: 'tresor.json', mode: '100644', type: 'blob', content: headTxt(V) });
-  for (const n of gone) ent.push({ path: `garmin/in/${n}.bin`, mode: '100644', type: 'blob', sha: null });
+  /* Nichts wird gelöscht: Das Original wandert unverändert und verschlüsselt ins Archiv */
+  for (const n of gone) ent.push({ path: `garmin/archiv/${n}.bin`, mode: '100644', type: 'blob', sha: inbox.get(n) }, { path: `garmin/in/${n}.bin`, mode: '100644', type: 'blob', sha: null });
   for (let i = 0; i < ent.length;) { const part = []; let size = 0; while (i < ent.length && part.length < 100 && size < 1500000) { size += (ent[i].content || '').length; part.push(ent[i++]); } if (ent.length > 100) say(`Sende ${i} von ${ent.length} …`); base = (await api(`${R}/trees`, { method: 'POST', body: { base_tree: base, tree: part } })).sha; }
   const com = await api(`${R}/commits`, { method: 'POST', body: { message: 'Abgleich', tree: base, parents: [head] } });
   try { await api(`${R}/refs/heads/${encodeURIComponent(cfg.branch)}`, { method: 'PATCH', body: { sha: com.sha, force: false } }); } catch (e) { if (e.status === 422 || e.status === 409) return false; throw e; }
   await queue(async () => { const put = []; for (const [n, , sha] of out) { const r = recs.get(n); r.base = sha; if (r.sha === sha) r.dirty = 0; put.push([n, r]); } await store('docs', put); });
-  for (const n of gone) { inbox.delete(n); kill.delete(n); }
+  for (const n of gone) { if (archive) archive.set(n, inbox.get(n)); inbox.delete(n); kill.delete(n); }
   cfg.last = inbox.size ? null : com.sha; await saveCfg(); return ![...recs.values()].some(r => r.dirty) || true;
 }
 const saveCfg = async () => store('meta', [['sync', cfg ? await seal('sync', cfg) : undefined]]);
@@ -231,9 +233,24 @@ const ready = new Promise(r => { done = r; });
 function save({ filename, data }) { const u = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' })), a = document.createElement('a'); a.href = u; a.download = filename; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 60000); }
 window.claude = { use: async n => { await ready; return { db: { doc: docRef, collection: colRef }, user: { id: async () => ME }, downloads: { save: async o => save(o) } }[n] || null; } };
 const Vault = window.Vault = {
-  onstate: null, get state() { return { ...state, repo: cfg && cfg.repo, open: [...recs.values()].filter(r => r.dirty).length, garmin: { an: !!(mem.get(GKEY) && mem.get(GKEY).d), stand: gst, wartet: inbox.size - kill.size, fehler: bad } }; }, sync, onbox: null, onboxdone: null,
+  onstate: null, get state() { return { ...state, repo: cfg && cfg.repo, open: [...recs.values()].filter(r => r.dirty).length, garmin: { an: !!(mem.get(GKEY) && mem.get(GKEY).d), stand: gst, wartet: inbox.size - kill.size, fehler: bad } }; }, sync,
+  /* Original aus dem Archiv holen und auf dem Gerät entschlüsseln */
+  async roh(name) {
+    const x = mem.get(GKEY); if (!cfg || !x || !x.d) throw err('Garmin ist nicht verbunden.'); if (!/^[0-9a-f]{40}$/.test(name || '')) throw err('Zu diesem Eintrag gibt es kein Garmin-Original.');
+    if (!archive || !archive.has(name)) { const t = await api(`${`/repos/${cfg.repo}/git`}/trees/${encodeURIComponent(cfg.branch)}?recursive=1`); archive = new Map(t.tree.filter(y => y.type === 'blob' && /^garmin\/(archiv|in)\//.test(y.path)).map(y => [y.path.split('/').pop().slice(0, -4), y.sha])); }
+    const sha = archive.get(name); if (!sha) throw err('Original nicht im Archiv gefunden.'); const b = await api(`/repos/${cfg.repo}/git/blobs/${sha}`); return unseal(x.d.jwk, x.d.kid, name, dec.decode(un64(b.content)));
+  },
+  /* Alle Originale noch einmal auswerten, etwa nach einer Verbesserung der App. Eigene Angaben bleiben. */
+  async neu(step) {
+    const x = mem.get(GKEY); if (!cfg || !x || !x.d) throw err('Garmin ist nicht verbunden.'); if (boxing) throw err('Gerade wird schon eingelesen.'); boxing = true; let n = 0;
+    try {
+      const t = await api(`/repos/${cfg.repo}/git/trees/${encodeURIComponent(cfg.branch)}?recursive=1`), l = t.tree.filter(y => y.type === 'blob' && y.path.startsWith('garmin/archiv/')).map(y => ({ name: y.path.slice(14, -4), sha: y.sha }));
+      for (let i = 0; i < l.length; i += 8) { const part = l.slice(i, i + 8), got = await blobs(part), list = []; for (const p of part) try { const o = await unseal(x.d.jwk, x.d.kid, p.name, got.get(p.name)); o._roh = p.name; list.push(o); } catch (e) { /* zählt nicht mit */ }
+        await Vault.onbox(list, true); n += list.length; if (step) step(Math.min(i + 8, l.length), l.length); }
+    } finally { boxing = false; } later(); return n;
+  }, onbox: null, onboxdone: null,
   /* Schlüsselpaar anlegen (oder das vorhandene nehmen) und den öffentlichen Teil ins Datenrepo legen */
-  async garminOn({ days = 120, actDays = 365 } = {}) {
+  async garminOn({ days = 365, actDays = 730 } = {}) {
     if (!cfg) throw err('Verbinde zuerst den Abgleich mit GitHub.'); await sync(); if (!state.ok) throw err(state.text);
     let x = mem.get(GKEY); if (!x || !x.d) { const k = await sub.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']), jwk = await sub.exportKey('jwk', k.privateKey); await queue(() => write(GKEY, { kid: hex(rnd(8)), jwk, pub: null })); const raw = b64(await sub.exportKey('raw', k.publicKey)); await queue(() => write(GKEY, { ...mem.get(GKEY).d, pub: raw })); x = mem.get(GKEY); }
     await sync(); if (!state.ok) throw err(state.text);

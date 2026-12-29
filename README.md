@@ -53,8 +53,10 @@ Jeder Eintrag ist eine eigene Datei. Bei Konflikten gewinnt die neuere Fassung, 
 
 ## Dateien
 
-`core.js` Berechnungen und Datei-Import, `body.js` Kraftübungen und Recovery, `garmin.js` Auswertung der Garmin-Daten, `app.js` Oberfläche, `store.js` Tresor und Abgleich, `sw.js` Offline-Betrieb. Kein Build-Schritt. Zum Ausprobieren: `python3 -m http.server` und `http://localhost:8000` öffnen.
+`core.js` Berechnungen und Datei-Import, `body.js` Kraftübungen und Recovery, `garmin.js` Auswertung der Garmin-Daten, `fit.js` Feldnamen des FIT-Formats, `app.js` Oberfläche, `store.js` Tresor und Abgleich, `sw.js` Offline-Betrieb. Kein Build-Schritt. Zum Ausprobieren: `python3 -m http.server` und `http://localhost:8000` öffnen.
 
 Schriften: Hanken Grotesk und JetBrains Mono. ZIP-Import: fflate. Lizenzen liegen neben den Dateien.
 
 Vorstart ist kein Medizinprodukt und ersetzt keine ärztliche Beratung.
+
+Garmin-Originale werden nach dem Einlesen nicht gelöscht, sondern verschlüsselt nach `garmin/archiv/` im privaten Datenrepo verschoben. Daraus lässt sich alles neu auswerten.

@@ -272,7 +272,7 @@ function more(act, m, A, per, mov) {
   if (m.sport === 'bike') {
     const on = x => x.cad > 20 && (x.pw == null || x.pw > 30); let sc = 0, tc = 0, tz = 0; for (const x of A) { if (x.cad != null) { if (x.cad > 20) { sc += x.cad * x.dt; tc += x.dt; } else tz += x.dt; } }
     put('ped', { cad: tc > 120 ? Math.round(sc / tc) : ok(S.cad, 20, 200), roll: tc > 120 ? Math.round(tz / (tz + tc) * 100) : null, rp: R(avg('rp', 25, 75, on) ?? ok(S.rp, 25, 75)), te: R(avg('te', 1, 100, on), 0), ps: R(avg('ps', 1, 100, on), 0) });
-    if (per.length >= 60) { const P = [0]; for (const v of per) P.push(P[P.length - 1] + v); const o = {}; for (const w of [5, 60, 300, 1200, 3600]) if (per.length >= w) { let b = 0; for (let i = w; i < P.length; i++) b = Math.max(b, P[i] - P[i - w]); o[w] = Math.round(b / w); } if (o[5]) act.best = o; }
+    if (per.length >= 60) { const P = [0]; for (const v of per) P.push(P[P.length - 1] + v); const o = {}; for (const w of [5, 15, 60, 180, 300, 720, 1200, 3600]) if (per.length >= w) { let b = 0; for (let i = w; i < P.length; i++) b = Math.max(b, P[i] - P[i - w]); o[w] = Math.round(b / w); } if (o[5]) act.best = o; }
   }
   if (m.sport === 'swim' && m.lens && m.lens.length) {
     const L = m.lens.filter(x => (x[12] == null || x[12] === 1) && x[5] > 0 && x[4] > 5000), T = x => x[4] / 1000; if (L.length >= 2) { const pool = ok(S.pool, 10, 100), sw = L.map(x => T(x) + x[5]), n = Math.floor(L.length / 3), ty = {}; for (const x of L) if (x[7] != null) ty[x[7]] = (ty[x[7]] || 0) + 1; const rest = m.lens.filter(x => x[12] === 0).reduce((s, x) => s + T(x), 0);

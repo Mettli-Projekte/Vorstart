@@ -54,7 +54,7 @@ begin
       if not found then raise exception 'original fehlt'; end if;
     else delete from vorstart.dateien where pfad = x->>'p'; end if;
   end loop;
-  update vorstart.intern set version = version + 1 returning version into v; return v;
+  update vorstart.intern set version = version + 1 where eins returning version into v; return v;
 end $$;
 
 -- ---------- Für die App ----------
@@ -93,7 +93,7 @@ begin
   if i.url is null or not exists (select 1 from vorstart.dateien where pfad = 'garmin/tresor-pub.json') then return false; end if;
   if i.lauf > now() - interval '170 seconds' or i.anstoss > now() - interval '60 seconds' then return false; end if;
   if not sofort and i.stand_at is not null and i.stand_at > now() - (case when i.code is not null then interval '30 minutes' when i.voll then interval '2 hours' else interval '0' end) then return false; end if;
-  update vorstart.intern set anstoss = now();
+  update vorstart.intern set anstoss = now() where eins;
   perform net.http_post(url := i.url || '/functions/v1/garmin', headers := jsonb_build_object('Content-Type', 'application/json', 'x-vorstart', i.dienst), body := '{}'::jsonb);
   return true;
 end $$;
@@ -109,7 +109,7 @@ create or replace function public.vs_d_ablegen(k text, e jsonb, ende jsonb) retu
 begin
   perform 1 from vorstart.intern i where i.dienst = k for update; if not found then return false; end if;
   perform vorstart.eintragen(e);
-  if ende is not null then update vorstart.intern set lauf = null, stand_at = now(), voll = coalesce((ende->>'voll')::boolean, false), code = ende->>'code'; end if;
+  if ende is not null then update vorstart.intern set lauf = null, stand_at = now(), voll = coalesce((ende->>'voll')::boolean, false), code = ende->>'code' where eins; end if;
   return true;
 end $$;
 

@@ -29,6 +29,8 @@ async function unwrap(w, secret, aad) {
   const k = await kek(secret, un64(w.salt), w.iter);
   try { return new Uint8Array(await sub.decrypt({ name: 'AES-GCM', iv: un64(w.iv), additionalData: enc.encode(aad) }, k, un64(w.key))); } catch (e) { throw err('Passwort oder Wiederherstellungscode stimmt nicht.', 'pass'); }
 }
+/* Nachweis für die Anmeldung. Eigener fester Salt, daher ohne Bezug zum Schlüssel, der den Tresor öffnet. Der Server speichert davon nur den Hash. */
+async function proof(secret, url) { const k = await sub.importKey('raw', enc.encode(secret.normalize('NFKC')), 'PBKDF2', false, ['deriveBits']); return b64(await sub.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('vorstart/anmeldung/1/' + url), iterations: ITER }, k, 256)); }
 async function derive(master) {
   const h = await sub.importKey('raw', master, 'HKDF', false, ['deriveKey']), p = info => ({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: enc.encode(info) });
   return { data: await sub.deriveKey(p('vorstart/daten/1'), h, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']), name: await sub.deriveKey(p('vorstart/namen/1'), h, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']) };
@@ -45,7 +47,7 @@ const normCode = s => s.toUpperCase().replace(/O/g, '0').replace(/[IL]/g, '1').r
 /* ---------- IndexedDB ---------- */
 let idb;
 const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
-async function openDb() { const r = indexedDB.open('vorstart-tresor', 1); r.onupgradeneeded = () => { r.result.createObjectStore('meta'); r.result.createObjectStore('docs'); }; idb = await req(r); }
+async function openDb() { const r = indexedDB.open('vorstart-tresor', 1); r.onupgradeneeded = () => { r.result.createObjectStore('meta'); r.result.createObjectStore('docs'); }; idb = await req(r); idb.onversionchange = () => { idb.close(); location.reload(); }; /* in einem anderen Tab gelöscht */ }
 const get = (s, k) => req(idb.transaction(s).objectStore(s).get(k));
 const all = async s => { const o = idb.transaction(s).objectStore(s), [k, v] = await Promise.all([req(o.getAllKeys()), req(o.getAll())]); return k.map((x, i) => [x, v[i]]); };
 const store = (s, list) => new Promise((ok, no) => { const t = idb.transaction(s, 'readwrite'), o = t.objectStore(s); for (const [k, v] of list) v === undefined ? o.delete(k) : o.put(v, k); t.oncomplete = () => ok(); t.onerror = t.onabort = () => no(err('Speichern auf dem Gerät fehlgeschlagen (Speicher voll?).', 'quota_exceeded')); });
@@ -57,12 +59,18 @@ const recs = new Map();                        /* Name -> {c, sha, base, dirty} 
 const subs = new Set();
 const fire = paths => { for (const s of subs) if (!paths || paths.some(p => s.hit(p))) s.run(); };
 const freeze = o => { if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.freeze(o); Object.values(o).forEach(freeze); } return o; };
-const snap = p => { const x = mem.get(p); return { id: p.split('/').pop(), exists: !!(x && x.d), data: () => x && x.d || undefined, metadata: { fromCache: false, hasPendingWrites: false } }; };
+const snap = p => { const x = mem.get(p); return { id: p.split('/').pop(), exists: !!(x && x.d), deleted: !!x && !x.d, data: () => x && x.d || undefined, metadata: { fromCache: false, hasPendingWrites: false } }; };
 async function write(path, d) {
   const old = mem.get(path), t = Math.max(Date.now(), old ? old.t + 1 : 0), name = await nameOf(path), c = await seal(name, { p: path, t, d }), sha = await gitSha(c), r = recs.get(name);
   const n = { c, sha, base: r ? r.base : null, dirty: 1 };
-  await store('docs', [[name, n]]); recs.set(name, n); mem.set(path, { d: freeze(d == null ? null : JSON.parse(JSON.stringify(d))), t }); fire([path]); later();
+  await store('docs', [[name, n]]); recs.set(name, n); mem.set(path, { d: freeze(d == null ? null : JSON.parse(JSON.stringify(d))), t }); fire([path]); later(); melden([name]);
 }
+/* Vorstart kann in zwei Tabs offen sein (oder als App und im Browser). Jeder Tab erfährt, was der andere gespeichert hat. */
+const kanal = 'BroadcastChannel' in window ? new BroadcastChannel('vorstart') : null, melden = names => { if (kanal && names.length) kanal.postMessage({ docs: names }); }, meldeKopf = () => { if (kanal) kanal.postMessage({ kopf: 1 }); };
+if (kanal) kanal.onmessage = e => { if (!K) return; queue(async () => {
+  if (e.data.kopf) { V = await get('meta', 'vault') || V; const s = await get('meta', 'sync'); cfg = s ? await open('sync', s) : null; if (cfg) cfg.last = null; if (Vault.onstate) Vault.onstate(); return; }
+  const P = []; for (const n of e.data.docs || []) { const r = await get('docs', n); if (!r) continue; const o = await open(n, r.c), m = mem.get(o.p); recs.set(n, r); if (!m || o.t >= m.t) { mem.set(o.p, { d: freeze(o.d), t: o.t }); P.push(o.p); } } if (P.length) fire(P);
+}); };
 let chain = Promise.resolve();
 const queue = f => { const p = chain.then(f); chain = p.catch(() => {}); return p; };
 const listen = (hit, run) => { const s = { hit, run }; subs.add(s); queueMicrotask(() => subs.has(s) && run()); return () => subs.delete(s); };
@@ -70,19 +78,20 @@ const docRef = p => ({ id: p.split('/').pop(), path: p, get: async () => snap(p)
 const colRef = p => { const inCol = x => x.startsWith(p + '/') && !x.slice(p.length + 1).includes('/'); const o = { path: p, doc: i => docRef(p + '/' + i), limit: () => o, onSnapshot: f => listen(inCol, () => { const docs = [...mem.keys()].filter(x => inCol(x) && mem.get(x).d).sort().map(snap); f({ docs, size: docs.length, empty: !docs.length, metadata: { fromCache: false } }); }) }; return o; };
 
 /* ---------- Abgleich mit GitHub ---------- */
-let state = { text: 'Nur auf diesem Gerät', ok: true, at: null }, running = false, again = false, timer;
+let state = { text: 'Nur auf diesem Gerät', ok: true, at: null }, running = false, timer;
 const say = (text, ok = true) => { state = { ...state, text, ok }; if (Vault.onstate) Vault.onstate(); };
 const later = () => { if (!cfg) return; clearTimeout(timer); timer = setTimeout(sync, 4000); };
 /* Supabase: dieselben Schritte wie bei GitHub, nur gegen die Funktionen vs_* aus supabase/einrichten.sql */
 async function rpc(c, name, args) {
   let r; try { r = await fetch(`${c.url}/rest/v1/rpc/${name}`, { method: 'POST', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', headers: { apikey: c.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ g: c.geheim, ...args }) }); } catch (e) { throw err('Keine Verbindung zu Supabase. Falls das länger so bleibt: Prüfe dort, ob dein Projekt pausiert ist.', 'offline'); }
   if (r.ok) return r.json(); const m = await r.json().catch(() => ({}));
-  throw Object.assign(err(m.code === '28000' || m.message === 'zugang' ? 'Supabase kennt dieses Gerät nicht. In der Datenbank ist schon ein anderes angemeldet, verbinde dich mit dessen Gerätecode.' : r.status === 401 ? 'Der Supabase-Schlüssel stimmt nicht.' : r.status === 404 ? 'In diesem Projekt fehlt die Einrichtung. Führe zuerst einrichten.sql im SQL Editor aus.' : r.status === 429 ? 'Supabase bremst gerade. Später erneut.' : r.status >= 500 && !m.message ? 'Supabase antwortet nicht. Prüfe dort, ob dein Projekt pausiert ist.' : 'Supabase-Fehler ' + r.status + (m.message ? ': ' + m.message : '')), { status: r.status === 401 || r.status === 404 ? 400 : r.status });
+  const zu = m.code === '28000' || m.message === 'zugang';
+  throw Object.assign(err(zu ? 'Dieses Gerät ist nicht angemeldet.' : r.status === 401 ? 'Der Supabase-Schlüssel stimmt nicht.' : r.status === 404 ? 'In diesem Projekt fehlt die Einrichtung. Führe zuerst einrichten.sql im SQL Editor aus.' : r.status === 429 ? 'Supabase bremst gerade. Später erneut.' : m.code === '25006' || m.code === '53100' ? 'Die Datenbank ist voll und nimmt nichts mehr an. Deine Änderungen bleiben auf diesem Gerät.' : m.code === '57014' ? 'Supabase war zu langsam. Der nächste Abgleich macht weiter.' : r.status >= 500 && !m.message ? 'Supabase antwortet nicht. Prüfe dort, ob dein Projekt pausiert ist.' : 'Supabase-Fehler ' + r.status + (m.message ? ': ' + m.message : '')), { status: r.status === 401 || r.status === 404 ? 400 : r.status, code: zu ? 'zugang' : undefined });
 }
-let sbMb = null;
+let sbMb = null, sbLogin = null;  /* sbLogin: [Passwort hinterlegt, Wiederherstellungscode hinterlegt] */
 async function sbApi(path, o, c) {
   const p = path.replace(/^\/repos\/[^/]+\/[^/]+/, ''), B = o.body, no = (status, m) => { throw Object.assign(err(m || 'Nicht gefunden'), { status }); }; let x;
-  const list = async () => { const l = await rpc(c, 'vs_liste', {}); sbMb = l.mb; return l; }, one = async sha => { const t = (await rpc(c, 'vs_lesen', { s: [sha] }))[sha]; if (t == null) no(404); return t; }, put = async (v, e) => { const n = await rpc(c, 'vs_schreiben', { v: +v, e }); if (n == null) no(409); return String(n); };
+  const list = async () => { const l = await rpc(c, 'vs_liste', {}); sbMb = l.mb; sbLogin = l.login || null; return l; }, one = async sha => { const t = (await rpc(c, 'vs_lesen', { s: [sha] }))[sha]; if (t == null) no(404); return t; }, put = async (v, e) => { const n = await rpc(c, 'vs_schreiben', { v: +v, e }); if (n == null) no(409); return String(n); };
   if (p.startsWith('/git/ref/heads/')) return { object: { sha: String(await rpc(c, 'vs_stand', {})) } };
   if (x = p.match(/^\/git\/commits\/(\d+)$/)) return { tree: { sha: x[1] } };
   if (p === '/git/trees') { const e = []; for (const y of B.tree) e.push(y.content != null ? { p: y.path, s: await gitSha(y.content), c: y.content } : y.sha ? { p: y.path, s: y.sha } : { p: y.path }); return { sha: await put(B.base_tree, e) }; }
@@ -100,6 +109,12 @@ function cleanSb(url, key) {
   return { url: `https://${m[1].toLowerCase()}.supabase.co`, key };
 }
 const sbCfg = c => ({ typ: 'sb', repo: 'supabase/' + new URL(c.url).hostname.split('.')[0], branch: 'main', url: c.url, key: c.key, geheim: c.geheim, last: null });
+/* Persönlicher Anmeldelink: nur Adresse und öffentlicher Schlüssel des Projekts, kein Geheimnis. Der Teil nach # geht nie an einen Server. */
+const ortLink = c => location.origin + location.pathname + '#v=' + new URL(c.url).hostname.split('.')[0] + '.' + c.key;
+const ortAus = t => { const m = String(t).trim().match(/(?:^|#)v=([a-z0-9]{16,30})\.([\w.-]+)$/), w = String(t).trim().split(/[\s,;]+/); if (!m && w.length === 2) return cleanSb(w[0], w[1]); if (!m) throw err('Das ist kein Anmeldelink. Er enthält #v= und danach eine lange Zeichenfolge.'); return cleanSb(m[1], m[2]); };
+const ortSet = c => { try { localStorage.setItem('vorstart.ort', JSON.stringify({ url: c.url, key: c.key })); } catch (e) { } };
+const ortGet = () => { try { const o = JSON.parse(localStorage.getItem('vorstart.ort')); return o && cleanSb(o.url, o.key); } catch (e) { return null; } };
+const ortHash = () => { if (!/^#v=/.test(location.hash)) return false; try { ortSet(ortAus(location.hash)); } catch (e) { return false; } history.replaceState(null, '', location.pathname); return true; };
 const sbCode = c => 'vs1.' + b64(enc.encode(JSON.stringify([c.url, c.key, c.geheim]))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const sbAus = t => { try { const [url, key, geheim] = JSON.parse(dec.decode(un64(String(t).replace(/\s/g, '').replace(/^vs1\./, '').replace(/-/g, '+').replace(/_/g, '/')))); if (!geheim) throw 0; return { ...cleanSb(url, key), geheim }; } catch (e) { throw err('Dieser Gerätecode ist unvollständig. Er beginnt mit vs1.'); } };
 async function sbHead(c) { try { return checkHead(JSON.parse(dec.decode(un64((await sbApi('/repos/a/b/contents/tresor.json', {}, c)).content)))); } catch (e) { if (e.status === 404) return null; throw e; } }
@@ -123,7 +138,7 @@ async function blobs(list) {
   const out = new Map(), [owner, repo] = cfg.repo.split('/');
   for (let i = 0; i < list.length; i += 40) {
     const part = list.slice(i, i + 40); if (list.length > 40) say(`Lade ${i} von ${list.length} …`);
-    if (cfg.typ === 'sb') { const g = await rpc(cfg, 'vs_lesen', { s: part.map(x => x.sha) }); for (const x of part) { if (g[x.sha] == null) throw err('Abgleich kollidiert mit einem anderen Gerät. Später erneut.'); out.set(x.name, g[x.sha]); } continue; }
+    if (cfg.typ === 'sb') { const g = await rpc(cfg, 'vs_lesen', { s: part.map(x => x.sha) }); for (const x of part) { if (g[x.sha] == null) throw err('Auf dem Server hat sich gerade etwas geändert. Der nächste Abgleich macht weiter.', 'weg'); out.set(x.name, g[x.sha]); } continue; }
     try {
       const q = `query($o:String!,$r:String!){repository(owner:$o,name:$r){${part.map((x, k) => `b${k}:object(oid:"${x.sha}"){...on Blob{text isTruncated}}`).join(' ')}}}`, g = await api('/graphql', { method: 'POST', body: { query: q, variables: { o: owner, r: repo } } });
       part.forEach((x, k) => { const b = g.data && g.data.repository && g.data.repository['b' + k]; if (b && b.text != null && !b.isTruncated) out.set(x.name, b.text); });
@@ -132,17 +147,19 @@ async function blobs(list) {
   }
   return out;
 }
-async function sync() {
-  if (!cfg || !K) return; if (running) { again = true; return; }
+/* Läuft schon ein Abgleich, wird danach noch einer gemacht. Wer wartet, wartet auf diesen zweiten: Sonst gälte ein alter Stand als Erfolg. */
+let cur = null, next = null;
+function sync() { if (!cfg || !K) return Promise.resolve(); if (cur) return next ||= cur.then(() => { next = null; return sync(); }); return cur = syncRun().finally(() => { cur = null; }); }
+async function syncRun() {
   running = true; clearTimeout(timer); say('Gleiche ab …');
-  try { for (let n = 0; ; n++) { if (await round()) break; if (n > 4) throw err('Abgleich kollidiert mit einem anderen Gerät. Später erneut.'); } state.at = Date.now(); say('Abgeglichen'); }
-  catch (e) { say(e.code === 'offline' ? 'Offline. Wird später abgeglichen.' : e.message, e.code === 'offline'); }
-  running = false; if (again) { again = false; later(); } if (state.ok) empty();
+  try { for (let n = 0; ; n++) { if (await round()) break; if (n > 4) throw err('Abgleich kollidiert mit einem anderen Gerät. Später erneut.'); } await loginPush(); state.at = Date.now(); state.ab = false; say('Abgeglichen'); meldeKopf(); }
+  catch (e) { state.ab = e.code === 'zugang'; say(e.code === 'offline' ? 'Offline. Wird später abgeglichen.' : e.message, e.code === 'offline'); }
+  running = false; if (state.ok) empty();
 }
 /* ---------- Garmin-Eingang ----------
    Das Programm im Datenrepo verschlüsselt mit unserem öffentlichen Schlüssel. Der private liegt nur im Tresor. */
 const GKEY = `data/users/${ME}/geheim/garmin`, GPUB = 'garmin/tresor-pub.json';
-let archive = null, inbox = new Map(), kill = new Map(), boxing = false, gst = null, gstSha = null, bad = 0;
+let archive = null, inbox = new Map(), kill = new Map(), boxing = false, gst = null, gstSha = null, bad = 0, weg = 0, defekt = 0;
 async function unseal(jwk, kid, name, txt) {
   const u = un64(txt); if (u[0] !== 1 || u.length < 95) throw err('Unbekanntes Format');
   const ep = u.slice(1, 66), iv = u.slice(66, 78), k0 = await sub.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']), pub = await sub.importKey('raw', ep, { name: 'ECDH', namedCurve: 'P-256' }, false, []), z = await sub.deriveBits({ name: 'ECDH', public: pub }, k0, 256);
@@ -156,13 +173,18 @@ async function empty() {
       const all = [...inbox].filter(([n, sha]) => kill.get(n) !== sha), part = all.slice(0, 8).map(([name, sha]) => ({ name, sha })); if (!part.length) break;
       say(`Lese Garmin-Daten, noch ${all.length} …`); const got = await blobs(part), list = [];
       for (const p of part) try { const o = await unseal(x.d.jwk, x.d.kid, p.name, got.get(p.name)); o._roh = p.name; list.push(o); } catch (e) { bad++; }
-      await Vault.onbox(list); for (const p of part) kill.set(p.name, p.sha); done += list.length;
+      bad += await Vault.onbox(list) || 0; for (const p of part) kill.set(p.name, p.sha); done += part.length; weg = 0;
       if (done % 64 === 0) { boxing = false; await sync(); return; }
     }
     if (done) { if (Vault.onboxdone) Vault.onboxdone(done); say('Garmin-Daten übernommen'); later(); }
-  } catch (e) { say(e.code === 'offline' ? 'Offline. Wird später abgeglichen.' : 'Garmin-Daten nicht lesbar: ' + e.message, e.code === 'offline'); }
+  } catch (e) {
+    /* Der Abruf hat eine Datei inzwischen durch eine neuere ersetzt: Liste neu holen */
+    if (e.code === 'weg' && weg++ < 3) { boxing = false; cfg.last = null; await sync(); return; }
+    say(e.code === 'offline' ? 'Offline. Wird später abgeglichen.' : 'Garmin-Daten noch nicht eingelesen: ' + e.message, e.code === 'offline');
+  }
   boxing = false;
 }
+const gleich = (a, b) => { const f = o => JSON.stringify(o, (k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort((x, y) => x[0] < y[0] ? -1 : 1)) : v); return f(a) === f(b); };
 async function round() {
   const R = '/repos/' + cfg.repo + '/git', head = (await api(`${R}/ref/heads/${encodeURIComponent(cfg.branch)}`)).object.sha;
   let base = (await api(`${R}/commits/${head}`)).tree.sha, pushHead = false;
@@ -171,28 +193,32 @@ async function round() {
     const vt = tree.tree.find(x => x.path === 'tresor.json');
     if (vt && vt.sha !== await gitSha(headTxt(V))) {
       const h = checkHead(JSON.parse(dec.decode(un64((await api(`${R}/blobs/${vt.sha}`)).content))));
-      if (h.id !== V.id) throw err('Im Datenrepo liegt ein anderer Tresor.');
-      if (h.rev > V.rev) { V = h; await store('meta', [['vault', V]]); } else if (h.rev < V.rev) pushHead = true;
+      if (h.id !== V.id) throw err('Im Abgleich liegt ein anderer Tresor als auf diesem Gerät.');
+      /* Gleicher Stand, anderer Inhalt: Zwei Geräte haben das Passwort gleichzeitig geändert. Es gilt überall die Fassung im Abgleich. */
+      if (h.rev >= V.rev) { V = h; await store('meta', [['vault', V]]); } else pushHead = true;
     } else if (!vt) pushHead = true;
     inbox = new Map(tree.tree.filter(x => x.type === 'blob' && /^garmin\/in\/[0-9a-f]{40}\.bin$/.test(x.path)).map(x => [x.path.slice(10, -4), x.sha]));
     archive = new Map(tree.tree.filter(x => x.type === 'blob' && x.path.startsWith('garmin/archiv/')).map(x => [x.path.slice(14, -4), x.sha]));
     const gs = tree.tree.find(x => x.path === 'garmin/stand.json'); if (gs && gs.sha !== gstSha) try { const b = await api(`${R}/blobs/${gs.sha}`), o = JSON.parse(dec.decode(un64(b.content))); gst = { at: o.at, ok: !!o.ok, code: o.code || null, voll: !!o.voll, bis: o.dayTo || null, akt: Array.isArray(o.a) ? o.a.length : null }; gstSha = gs.sha; } catch (e) { if (e.code === 'offline') throw e; }
     const rem = tree.tree.filter(x => x.type === 'blob' && /^d\/[0-9a-f]{64}$/.test(x.path)).map(x => ({ name: x.path.slice(2), sha: x.sha })), seen = new Set(rem.map(x => x.name));
-    const need = rem.filter(x => { const r = recs.get(x.name); return !r || x.sha !== r.sha && x.sha !== r.base; }), got = await blobs(need), put = [], paths = [];
+    const need = rem.filter(x => { const r = recs.get(x.name); return !r || x.sha !== r.sha && x.sha !== r.base; }), put = [], paths = []; let got; try { got = await blobs(need); } catch (e) { if (e.code === 'weg') return false; throw e; } let kaputt = 0;
     await queue(async () => {
       for (const x of need) {
-        const c = got.get(x.name); let o; try { o = await open(x.name, c); } catch (e) { throw err('Eine Datei im Datenrepo ist beschädigt oder wurde verändert. Abgleich gestoppt, deine Daten hier bleiben unberührt.'); }
-        if (await nameOf(o.p) !== x.name) throw err('Datei im Datenrepo passt nicht zu ihrem Namen.');
-        const r = recs.get(x.name), mine = mem.get(o.p); let w;
-        if (r && r.dirty && mine && mine.d && o.d && /\/days\//.test(o.p)) { /* beide Geräte haben denselben Tag geändert: Felder zusammenführen */
-          const [a, b] = mine.t >= o.t ? [o.d, mine.d] : [mine.d, o.d], d = { ...a, ...b, ...(a.check || b.check ? { check: { ...a.check, ...b.check } } : {}) }, t = Math.max(mine.t, o.t) + 1, nc = await seal(x.name, { p: o.p, t, d });
-          w = { c: nc, sha: await gitSha(nc), base: x.sha, dirty: 1 }; mem.set(o.p, { d: freeze(d), t });
+        const c = got.get(x.name), r = recs.get(x.name); let o; try { o = await open(x.name, c); if (await nameOf(o.p) !== x.name) throw 0; } catch (e) {
+          /* Beschädigt oder verändert: überspringen, damit der Rest weiterläuft. Haben wir eine gute Fassung, ersetzt sie die kaputte. */
+          if (r) { const w = { ...r, base: x.sha, dirty: 1 }; recs.set(x.name, w); put.push([x.name, w]); } else kaputt++; continue;
+        }
+        const mine = mem.get(o.p); let w;
+        if (r && r.dirty && mine && mine.d && o.d && /\/(days|acts|plan|meals)\/|\/profile$/.test(o.p) && !gleich(mine.d, o.d)) { /* Beide Geräte haben denselben Eintrag geändert: Felder zusammenführen, bei Streit gilt das Neuere */
+          const [a, b] = mine.t >= o.t ? [o.d, mine.d] : [mine.d, o.d], d = { ...a, ...b, ...(a.check || b.check ? { check: { ...a.check, ...b.check } } : {}) }, t = Math.max(mine.t, o.t) + 1;
+          if (mine.t < o.t && gleich(d, o.d)) { w = { c, sha: x.sha, base: x.sha, dirty: 0 }; mem.set(o.p, { d: freeze(o.d), t: o.t }); }
+          else { const nc = await seal(x.name, { p: o.p, t, d }); w = { c: nc, sha: await gitSha(nc), base: x.sha, dirty: 1 }; mem.set(o.p, { d: freeze(d), t }); }
         } else if (mine && mine.t > o.t) w = { ...r, base: x.sha, dirty: 1 };   /* unsere Fassung ist neuer, auch gegen zurückgespielte alte Stände */
         else { w = { c, sha: x.sha, base: x.sha, dirty: 0 }; mem.set(o.p, { d: freeze(o.d), t: o.t }); }
         recs.set(x.name, w); put.push([x.name, w]); paths.push(o.p);
       }
       for (const [n, r] of recs) if (!r.dirty && !seen.has(n)) { r.dirty = 1; r.base = null; put.push([n, r]); }
-      if (put.length) await store('docs', put);
+      if (put.length) { await store('docs', put); melden(put.map(x => x[0])); } defekt = kaputt;
     });
     if (paths.length) fire(paths);
   }
@@ -202,14 +228,32 @@ async function round() {
   const ent = out.map(x => ({ path: 'd/' + x[0], mode: '100644', type: 'blob', content: x[1] })); if (pushHead) ent.push({ path: 'tresor.json', mode: '100644', type: 'blob', content: headTxt(V) });
   /* Nichts wird gelöscht: Das Original wandert unverändert und verschlüsselt ins Archiv */
   for (const n of gone) ent.push({ path: `garmin/archiv/${n}.bin`, mode: '100644', type: 'blob', sha: inbox.get(n) }, { path: `garmin/in/${n}.bin`, mode: '100644', type: 'blob', sha: null });
-  try { for (let i = 0; i < ent.length;) { const part = []; let size = 0; while (i < ent.length && part.length < 100 && size < 1500000) { size += (ent[i].content || '').length; part.push(ent[i++]); } if (ent.length > 100) say(`Sende ${i} von ${ent.length} …`); base = (await api(`${R}/trees`, { method: 'POST', body: { base_tree: base, tree: part } })).sha; } } catch (e) { if (e.status === 409) return false; throw e; }
+  try { for (let i = 0; i < ent.length;) { const part = []; let size = 0; while (i < ent.length && part.length < 100 && size < 1500000) { size += (ent[i].content || '').length || 20000; part.push(ent[i++]); } if (ent.length > 100) say(`Sende ${i} von ${ent.length} …`); base = (await api(`${R}/trees`, { method: 'POST', body: { base_tree: base, tree: part } })).sha; } } catch (e) { if (e.status === 409) return false; throw e; }
   const com = await api(`${R}/commits`, { method: 'POST', body: { message: 'Abgleich', tree: base, parents: [head] } });
   try { await api(`${R}/refs/heads/${encodeURIComponent(cfg.branch)}`, { method: 'PATCH', body: { sha: com.sha, force: false } }); } catch (e) { if (e.status === 422 || e.status === 409) return false; throw e; }
   await queue(async () => { const put = []; for (const [n, , sha] of out) { const r = recs.get(n); r.base = sha; if (r.sha === sha) r.dirty = 0; put.push([n, r]); } await store('docs', put); });
   for (const n of gone) { if (archive) archive.set(n, inbox.get(n)); inbox.delete(n); kill.delete(n); }
   cfg.last = inbox.size ? null : com.sha; await saveCfg(); return ![...recs.values()].some(r => r.dirty) || true;
 }
-const saveCfg = async () => store('meta', [['sync', cfg ? await seal('sync', cfg) : undefined]]);
+const saveCfg = async () => { if (cfg && cfg.typ === 'sb') ortSet(cfg); await store('meta', [['sync', cfg ? await seal('sync', cfg) : undefined]]); };
+/* Nachweis vormerken und nach dem nächsten Abgleich hinterlegen. Gilt nur, solange der Tresorkopf derselbe ist, damit ein altes Passwort kein neues überschreibt. */
+async function loginSet(pass, code) { if (!cfg || cfg.typ !== 'sb') return; await store('meta', [['loginneu', await seal('loginneu', { kopf: await gitSha(headTxt(V)), url: cfg.url, login: await proof(pass, cfg.url), notfall: code ? await proof(code, cfg.url) : null })]]); }
+async function loginPush() { if (!cfg || cfg.typ !== 'sb') return; const x = await get('meta', 'loginneu'); if (!x) return; const o = await open('loginneu', x); if (o.kopf === await gitSha(headTxt(V)) && o.url === cfg.url) { await rpc(cfg, 'vs_login', { login: o.login, notfall: o.notfall }); sbLogin = [true, !!o.notfall || !!(sbLogin && sbLogin[1])]; } await store('meta', [['loginneu', undefined]]); }
+/* Nach dem Entsperren: Nachweis nachreichen, falls die Datenbank noch keinen hat */
+let loginBusy = false;
+async function loginAuto(pass) { if (!cfg || cfg.typ !== 'sb') return; loginBusy = true; try { if (cur) await cur; else await sync(); if (state.ok && sbLogin && !sbLogin[0]) { await loginSet(pass); await sync(); } } finally { loginBusy = false; if (Vault.onstate) Vault.onstate(); } }
+const FREMD = 'Dort liegt ein anderer Tresor als auf diesem Gerät. Willst du ihn hier öffnen: Speichere zuerst ein verschlüsseltes Backup, tippe dann auf „Gerät löschen“ und melde dich mit deinem Anmeldelink neu an.';
+/* Anmelden: Nachweis senden, Tresorkopf erhalten, hier auf dem Gerät öffnen */
+async function anmelden(ort, art, secret, neu, keep) {
+  const c = { ...ort, geheim: b64(rnd(33)) }, bw = await proof(secret, c.url), r = await rpc(c, 'vs_anmelden', { art, beweis: bw });
+  if (r.warte) throw err(`Zu viele Fehlversuche. Bitte warte noch ${r.warte} Minuten.`); if (r.leer) throw err('In diesem Projekt liegt noch kein Tresor.');
+  if (r.fehlt) throw err(art === 'code' ? 'Der Wiederherstellungscode ist für neue Geräte noch nicht hinterlegt. Führe im SQL Editor von Supabase „select vorstart.freigeben();“ aus und versuche es danach noch einmal.' : 'Die Anmeldung mit Passwort ist noch nicht eingeschaltet. Öffne Vorstart einmal auf deinem bisherigen Gerät. Hast du es nicht mehr, führe im SQL Editor von Supabase „select vorstart.freigeben();“ aus und versuche es danach noch einmal.');
+  if (r.falsch) throw err((art === 'code' ? 'Der Wiederherstellungscode stimmt nicht.' : 'Das Passwort stimmt nicht.') + (r.rest < 5 ? ` Noch ${r.rest} Versuche.` : ''), 'pass');
+  const h = checkHead(JSON.parse(r.tresor || r.frei)), m = await unwrap(h[art], secret, h.id + '/' + art); if (V && V.id !== h.id) throw err(FREMD);
+  const kopf = V && V.rev > h.rev ? V : art === 'code' ? { ...h, rev: h.rev + 1, pass: await wrap(m, neu, h.id + '/pass') } : h;
+  if (r.frei && !await rpc(c, 'vs_freigabe', { login: art === 'pass' ? bw : await proof(neu, c.url), notfall: art === 'code' ? bw : null })) throw err('Die Freigabe ist abgelaufen.');
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); const da = !!(K && V); V = kopf; await store('meta', [['vault', V]]); if (da) m.fill(0); else await enter(m, keep); cfg = sbCfg(c); await saveCfg(); if (art === 'code') await loginSet(neu, secret); await sync(); return state.ok ? null : state.text;
+}
 
 /* ---------- Tresor öffnen ---------- */
 async function enter(master, keep) {
@@ -217,8 +261,8 @@ async function enter(master, keep) {
 }
 async function load() {
   mem.clear(); recs.clear();
-  for (const [n, r] of await all('docs')) { const o = await open(n, r.c); mem.set(o.p, { d: freeze(o.d), t: o.t }); recs.set(n, r); }
-  const s = await get('meta', 'sync'); cfg = s ? await open('sync', s) : null;
+  for (const [n, r] of await all('docs')) { let o; try { o = await open(n, r.c); } catch (e) { defekt++; continue; } mem.set(o.p, { d: freeze(o.d), t: o.t }); recs.set(n, r); } /* Fehlendes holt der Abgleich neu */
+  const s = await get('meta', 'sync'); try { cfg = s ? await open('sync', s) : null; } catch (e) { cfg = null; } if (cfg && cfg.typ === 'sb') cfg.last = null;
   if (cfg) { state.text = 'Bereit zum Abgleich'; sync(); }
 }
 async function create(pass, keep) {
@@ -246,10 +290,13 @@ function showCode(code, next) {
   document.getElementById('g-copy').onclick = e => navigator.clipboard.writeText(code).then(() => { e.target.textContent = 'Kopiert'; }, () => {});
 }
 const SCREEN = {
-  start: () => gate(`<p>Deine Daten werden auf diesem Gerät verschlüsselt. Alle Berechnungen laufen hier, nicht auf einem Server.</p><div class="acts">${link('neu', 'Neu anfangen')}${link('geraet', 'Weiteres Gerät verbinden')}${link('backup', 'Backup einspielen')}</div>`, async () => {}),
+  start: () => gate(`<p>Deine Daten werden auf diesem Gerät verschlüsselt. Alle Berechnungen laufen hier, nicht auf einem Server.</p><div class="acts"><button type="button" class="b p" data-g="rein">Anmelden</button>${link('neu', 'Zum ersten Mal hier')}${link('backup', 'Backup einspielen')}</div>`, async () => {}),
+  rein: () => { const o = ortGet(); gate(`<h2>Anmelden</h2>${o ? '' : '<p>Du brauchst deinen persönlichen Anmeldelink und dein Passwort. Den Link zeigt Vorstart auf jedem angemeldeten Gerät unter „Profil und Daten“. Link verloren? Dann trag hier Projekt-URL und Publishable key aus deinem Supabase-Dashboard ein, mit einem Leerzeichen dazwischen.</p><label class="f">Anmeldelink<input id="g-ort" autocapitalize="off" autocomplete="off" spellcheck="false" required></label>'}<input type="text" autocomplete="username" value="vorstart" hidden>${F.pass('g-p', 'Passwort', 'current-password')}${F.keep}<div class="acts"><button class="b p">Anmelden</button>${link('codeneu', 'Passwort vergessen')}${link('mehr', 'Andere Wege')}</div>`, async v => { const c = o || ortAus(v('g-ort')); const t = await anmelden(c, 'pass', v('g-p'), null, v('g-keep')); finish(); if (t) setTimeout(() => say(t, false)); }); },
+  codeneu: () => { const o = ortGet(); gate(`<h2>Passwort vergessen</h2><p>Mit deinem Wiederherstellungscode setzt du ein neues Passwort.</p>${o ? '' : '<label class="f">Anmeldelink<input id="g-ort" autocapitalize="off" autocomplete="off" spellcheck="false" required></label>'}<label class="f">Wiederherstellungscode<input id="g-c" autocapitalize="characters" autocomplete="off" spellcheck="false" required></label>${F.pass('g-p', 'Neues Passwort, mindestens 12 Zeichen', 'new-password')}<div class="acts"><button class="b p">Neues Passwort setzen</button>${link('rein', 'Zurück')}</div>`, async v => { goodPass(v('g-p')); const t = await anmelden(o || ortAus(v('g-ort')), 'code', normCode(v('g-c')), v('g-p'), false); finish(); if (t) setTimeout(() => say(t, false)); }); },
+  mehr: () => gate(`<h2>Andere Wege</h2><p>„Neuen Tresor anlegen“ startet leer. Deine bisherigen Daten erscheinen darin nicht.</p><div class="acts">${link('geraet', 'Mit Gerätecode')}${link('backup', 'Backup einspielen')}${link('neu', 'Neuen Tresor anlegen')}${link(ortGet() ? 'rein' : 'start', 'Zurück')}</div>`, async () => {}),
   neu: () => gate(`<h2>Tresor anlegen</h2>${F.pass('g-p', 'Passwort, mindestens 12 Zeichen', 'new-password')}${F.pass('g-p2', 'Passwort wiederholen', 'new-password')}${F.keep}<div class="acts"><button class="b p">Tresor anlegen</button>${link('start', 'Zurück')}</div>`, async v => { goodPass(v('g-p')); if (v('g-p') !== v('g-p2')) throw err('Die Passwörter sind verschieden.'); if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); showCode(await create(v('g-p'), v('g-keep')), finish); }),
-  auf: () => gate(`<h2>Entsperren</h2>${F.pass('g-p', 'Passwort', 'current-password')}${F.keep}<div class="acts"><button class="b p">Entsperren</button>${link('code', 'Passwort vergessen')}</div>`, async v => { await enter(await unwrap(V.pass, v('g-p'), V.id + '/pass'), v('g-keep')); finish(); }),
-  code: () => gate(`<h2>Mit Code wiederherstellen</h2><label class="f">Wiederherstellungscode<input id="g-c" autocapitalize="characters" autocomplete="off" spellcheck="false" required></label>${F.pass('g-p', 'Neues Passwort, mindestens 12 Zeichen', 'new-password')}<div class="acts"><button class="b p">Neues Passwort setzen</button>${link(V ? 'auf' : 'start', 'Zurück')}</div>`, async v => { goodPass(v('g-p')); const m = await unwrap(V.code, normCode(v('g-c')), V.id + '/code'); V = { ...V, rev: V.rev + 1, pass: await wrap(m, v('g-p'), V.id + '/pass') }; await store('meta', [['vault', V]]); await enter(m, false); if (cfg) { cfg.last = null; later(); } finish(); }),
+  auf: () => gate(`<h2>Entsperren</h2>${F.pass('g-p', 'Passwort', 'current-password')}${F.keep}<div class="acts"><button class="b p">Entsperren</button>${link('code', 'Passwort vergessen')}</div>`, async v => { const p = v('g-p'); await enter(await unwrap(V.pass, p, V.id + '/pass'), v('g-keep')); finish(); loginAuto(p).catch(() => {}); }),
+  code: () => gate(`<h2>Mit Code wiederherstellen</h2><label class="f">Wiederherstellungscode<input id="g-c" autocapitalize="characters" autocomplete="off" spellcheck="false" required></label>${F.pass('g-p', 'Neues Passwort, mindestens 12 Zeichen', 'new-password')}<div class="acts"><button class="b p">Neues Passwort setzen</button>${link(V ? 'auf' : 'start', 'Zurück')}</div>`, async v => { goodPass(v('g-p')); const m = await unwrap(V.code, normCode(v('g-c')), V.id + '/code'); V = { ...V, rev: V.rev + 1, pass: await wrap(m, v('g-p'), V.id + '/pass') }; await store('meta', [['vault', V]]); await enter(m, false); if (cfg) { cfg.last = null; await loginSet(v('g-p'), normCode(v('g-c'))); later(); } finish(); }),
   geraet: () => gate(`<h2>Gerät verbinden</h2><p>Den Gerätecode zeigt dir Vorstart auf dem ersten Gerät unter „Profil und Daten“.</p><label class="f">Gerätecode<input id="g-gc" type="password" autocapitalize="off" autocomplete="off" spellcheck="false" required></label>${F.pass('g-p', 'Tresor-Passwort', 'current-password')}${F.keep}<div class="acts"><button class="b p">Verbinden</button>${link('start', 'Zurück')}${link('koppeln', 'Über GitHub')}</div>`, async v => {
     const c = sbAus(v('g-gc')), h = await sbHead(c); if (!h) throw err('Dort liegt noch kein Tresor. Lege ihn auf dem ersten Gerät an.');
     const m = await unwrap(h.pass, v('g-p'), h.id + '/pass'); V = h; await store('meta', [['vault', V]]); await enter(m, v('g-keep')); cfg = sbCfg(c); await saveCfg(); await sync(); if (!state.ok) { const t = state.text; finish(); setTimeout(() => say(t, false)); } else finish(); }),
@@ -268,20 +315,20 @@ const ready = new Promise(r => { done = r; });
 function save({ filename, data }) { const u = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' })), a = document.createElement('a'); a.href = u; a.download = filename; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 60000); }
 window.claude = { use: async n => { await ready; return { db: { doc: docRef, collection: colRef }, user: { id: async () => ME }, downloads: { save: async o => save(o) } }[n] || null; } };
 const Vault = window.Vault = {
-  onstate: null, get state() { return { ...state, repo: cfg && cfg.repo, sb: !!cfg && cfg.typ === 'sb', url: cfg && cfg.url, mb: sbMb, open: [...recs.values()].filter(r => r.dirty).length, garmin: { an: !!(mem.get(GKEY) && mem.get(GKEY).d), stand: gst, wartet: inbox.size - kill.size, fehler: bad } }; }, sync,
+  onstate: null, get state() { return { ...state, repo: cfg && cfg.repo, sb: !!cfg && cfg.typ === 'sb', login: cfg && cfg.typ === 'sb' && !loginBusy ? sbLogin : null, ab: !!state.ab, url: cfg && cfg.url, mb: sbMb, open: [...recs.values()].filter(r => r.dirty).length, garmin: { an: !!(mem.get(GKEY) && mem.get(GKEY).d), stand: gst, wartet: inbox.size - kill.size, fehler: bad }, defekt }; }, sync,
   /* Original aus dem Archiv holen und auf dem Gerät entschlüsseln */
-  async roh(name) {
+  async roh(name, nochmal) {
     const x = mem.get(GKEY); if (!cfg || !x || !x.d) throw err('Garmin ist nicht verbunden.'); if (!/^[0-9a-f]{40}$/.test(name || '')) throw err('Zu diesem Eintrag gibt es kein Garmin-Original.');
     if (!archive || !archive.has(name)) { const t = await api(`${`/repos/${cfg.repo}/git`}/trees/${encodeURIComponent(cfg.branch)}?recursive=1`); archive = new Map(t.tree.filter(y => y.type === 'blob' && /^garmin\/(archiv|in)\//.test(y.path)).map(y => [y.path.split('/').pop().slice(0, -4), y.sha])); }
-    const sha = archive.get(name); if (!sha) throw err('Original nicht im Archiv gefunden.'); const b = await api(`/repos/${cfg.repo}/git/blobs/${sha}`); return unseal(x.d.jwk, x.d.kid, name, dec.decode(un64(b.content)));
+    const sha = archive.get(name); if (!sha) throw err('Original nicht im Archiv gefunden.'); let b; try { b = await api(`/repos/${cfg.repo}/git/blobs/${sha}`); } catch (e) { if (e.status !== 404 || nochmal) throw e; archive = null; return Vault.roh(name, true); } return unseal(x.d.jwk, x.d.kid, name, dec.decode(un64(b.content)));
   },
   /* Alle Originale noch einmal auswerten, etwa nach einer Verbesserung der App. Eigene Angaben bleiben. */
-  async neu(step) {
+  async neu(step, fertig) {
     const x = mem.get(GKEY); if (!cfg || !x || !x.d) throw err('Garmin ist nicht verbunden.'); if (boxing) throw err('Gerade wird schon eingelesen.'); boxing = true; let n = 0;
     try {
-      const t = await api(`/repos/${cfg.repo}/git/trees/${encodeURIComponent(cfg.branch)}?recursive=1`), l = t.tree.filter(y => y.type === 'blob' && y.path.startsWith('garmin/archiv/')).map(y => ({ name: y.path.slice(14, -4), sha: y.sha }));
+      const t = await api(`/repos/${cfg.repo}/git/trees/${encodeURIComponent(cfg.branch)}?recursive=1`), l = t.tree.filter(y => y.type === 'blob' && y.path.startsWith('garmin/archiv/')).map(y => ({ name: y.path.slice(14, -4), sha: y.sha })).filter(y => !fertig || !fertig.has(y.name)); if (step) step(0, l.length);
       for (let i = 0; i < l.length; i += 8) { const part = l.slice(i, i + 8), got = await blobs(part), list = []; for (const p of part) try { const o = await unseal(x.d.jwk, x.d.kid, p.name, got.get(p.name)); o._roh = p.name; list.push(o); } catch (e) { /* zählt nicht mit */ }
-        await Vault.onbox(list, true); n += list.length; if (step) step(Math.min(i + 8, l.length), l.length); }
+        n += list.length - (await Vault.onbox(list, true) || 0); if (step) step(Math.min(i + 8, l.length), l.length); }
     } finally { boxing = false; } later(); return n;
   }, onbox: null, onboxdone: null,
   /* Schlüsselpaar anlegen (oder das vorhandene nehmen) und den öffentlichen Teil ins Datenrepo legen */
@@ -296,28 +343,38 @@ const Vault = window.Vault = {
   async garminOff() { let f; try { f = await api(`/repos/${cfg.repo}/contents/${GPUB}`); } catch (e) { if (e.status !== 404) throw e; } if (f) await api(`/repos/${cfg.repo}/contents/${GPUB}`, { method: 'DELETE', body: { message: 'Garmin getrennt', branch: cfg.branch, sha: f.sha } }); await queue(() => write(GKEY, null)); cfg.last = null; await sync(); },
   /* Supabase: das erste Gerät erzeugt das Gerätegeheimnis und meldet es an */
   async sbConnect(url, key) {
-    const c = { ...cleanSb(url, key), geheim: b64(rnd(33)) };
+    const c = { ...(/#v=/.test(url) ? ortAus(url) : cleanSb(url, key)), geheim: b64(rnd(33)) };
     /* vor dem Anmelden sichern, damit das Geheimnis bei einem Abbruch nicht verloren geht */
     const alt = await get('meta', 'sbneu'), a = alt ? await open('sbneu', alt) : null; if (a && a.url === c.url) c.geheim = a.geheim; else await store('meta', [['sbneu', await seal('sbneu', c)]]);
-    await rpc(c, 'vs_koppeln', { url: c.url }); const h = await sbHead(c); if (h && h.id !== V.id) throw err('Dort liegt schon ein anderer Tresor.');
+    try { await rpc(c, 'vs_koppeln', { url: c.url }); } catch (e) { if (e.code === 'zugang') ortSet(c); throw e; } /* Dort sind schon Geräte angemeldet: weiter mit dem Passwort */ const h = await sbHead(c); if (h && h.id !== V.id) throw err(FREMD);
     cfg = sbCfg(c); await saveCfg(); await sync(); if (!state.ok) throw err(state.text);
   },
+  /* Anmeldung mit Passwort: einschalten oder Wiederherstellungscode ergänzen */
+  link: () => cfg && cfg.typ === 'sb' ? ortLink(cfg) : null,
+  async login(pass, code) { (await unwrap(V.pass, pass, V.id + '/pass')).fill(0); const c = code ? normCode(code) : null; if (c) (await unwrap(V.code, c, V.id + '/code')).fill(0); await loginSet(pass, c); cfg.last = null; await sync(); if (!state.ok) throw err(state.text); if (Vault.onstate) Vault.onstate(); },
+  /* Neuer Wiederherstellungscode: erst zeigen, dann gelten lassen. Bis dahin bleibt der alte gültig. */
+  async codePruefen(pass) { (await unwrap(V.pass, pass, V.id + '/pass')).fill(0); return newCode(); },
+  async codeSetzen(pass, code) { const m = await unwrap(V.pass, pass, V.id + '/pass'); V = { ...V, rev: V.rev + 1, code: await wrap(m, normCode(code), V.id + '/code') }; m.fill(0); await store('meta', [['vault', V]]); if (cfg) { cfg.last = null; await loginSet(pass, normCode(code)); await sync(); } },
+  async neuAnmelden(pass) { const o = cfg && cfg.typ === 'sb' ? { url: cfg.url, key: cfg.key } : ortGet(); if (!o) throw err('Hier fehlt die Adresse deines Projekts. Nutze deinen Anmeldelink.'); const t = await anmelden(o, 'pass', pass, null, false); if (t) throw err(t); },
+  ort: () => { const o = ortGet(); return o && ortLink(o); },
+  async andereAb() { return rpc(cfg, 'vs_abmelden', {}); },
   sbCode: () => cfg && cfg.typ === 'sb' ? sbCode(cfg) : null,
   async jetzt() { return rpc(cfg, 'vs_jetzt', {}); },
-  async connect(repo, token) { token = token.trim(); const r = await checkRepo(cleanRepo(repo), token); if (r.vault && r.vault.id !== V.id) throw err('Dort liegt schon ein anderer Tresor. Nimm ein leeres Repo oder verbinde dieses Gerät beim ersten Start.');
+  async connect(repo, token) { token = token.trim(); const r = await checkRepo(cleanRepo(repo), token); if (r.vault && r.vault.id !== V.id) throw err(FREMD);
     if (!r.vault) await api(`/repos/${r.repo}/contents/tresor.json`, { method: 'PUT', body: { message: 'Tresor angelegt', content: b64(enc.encode(headTxt(V))), ...(r.branch ? { branch: r.branch } : {}) } }, token);
     cfg = { repo: r.repo, branch: r.branch, token, last: null }; await saveCfg(); await sync(); if (!state.ok) throw err(state.text); },
-  async disconnect() { cfg = null; await saveCfg(); say('Nur auf diesem Gerät'); },
-  async password(old, neu) { goodPass(neu); const m = await unwrap(V.pass, old, V.id + '/pass'); V = { ...V, rev: V.rev + 1, pass: await wrap(m, neu, V.id + '/pass') }; m.fill(0); await store('meta', [['vault', V]]); if (cfg) { cfg.last = null; await sync(); } },
+  async disconnect() { if (cfg && cfg.typ === 'sb') await store('meta', [['sbneu', await seal('sbneu', { url: cfg.url, key: cfg.key, geheim: cfg.geheim })]]); /* damit „Verbinden“ später ohne neue Anmeldung klappt */ cfg = null; inbox = new Map(); kill = new Map(); archive = null; gst = null; gstSha = null; sbLogin = null; await saveCfg(); say('Nur auf diesem Gerät'); },
+  async password(old, neu) { goodPass(neu); const m = await unwrap(V.pass, old, V.id + '/pass'); V = { ...V, rev: V.rev + 1, pass: await wrap(m, neu, V.id + '/pass') }; m.fill(0); await store('meta', [['vault', V]]); if (cfg) { cfg.last = null; await loginSet(neu); await sync(); } },
   backup() { save({ filename: 'vorstart-backup-' + Core.iso(new Date()) + '.vorstart', data: JSON.stringify({ vault: V, docs: Object.fromEntries([...recs].map(([n, r]) => [n, r.c])) }) }); },
-  async importJson(j) { if (!j || !j.prof && !j.acts || j.beispiel) throw err('Das ist kein Vorstart-Export (oder nur Beispieldaten).'); const P = `data/users/${ME}/profile`; let n = 0; if (j.prof) { await queue(() => write(P, j.prof)); n++; } for (const k of ['acts', 'days', 'meals', 'favs', 'plan', 'gday']) for (const [id, d] of Object.entries(j[k] || {})) if (/^[\w.:-]{1,120}$/.test(id) && d && typeof d === 'object') { await queue(() => write(`${P}/${k}/${id}`, d)); n++; } return n; },
+  async importJson(j) { if (!j || !j.prof && !j.acts || j.beispiel) throw err('Das ist kein Vorstart-Export (oder nur Beispieldaten).'); const P = `data/users/${ME}/profile`; let n = 0; const da = p => { const x = mem.get(p); return x && x.d; }, rein = async (p, d) => { const a = da(p), z = a ? { ...d, ...a } : d; if (a && gleich(z, a)) return; await queue(() => write(p, z)); n++; }; if (j.prof) await rein(P, j.prof); for (const k of ['acts', 'days', 'meals', 'favs', 'plan', 'gday']) for (const [id, d] of Object.entries(j[k] || {})) if (/^[\w.:-]{1,120}$/.test(id) && d && typeof d === 'object') await rein(`${P}/${k}/${id}`, d); return n; },
   async lock() { await store('meta', [['keys', undefined]]); location.reload(); },
   async wipe() { idb.close(); await new Promise(r => { const q = indexedDB.deleteDatabase('vorstart-tresor'); q.onsuccess = q.onerror = q.onblocked = r; }); location.reload(); },
 };
 setInterval(() => { if (cfg && K && !document.hidden) sync(); }, 15 * 60e3); addEventListener('online', () => sync()); document.addEventListener('visibilitychange', () => { if (cfg && K) sync(); });
 (async () => {
   if (!window.isSecureContext || !sub) return gate('<p>Vorstart braucht eine sichere Verbindung (https), sonst kann der Browser nicht verschlüsseln.</p>', async () => {});
-  try { await openDb(); V = await get('meta', 'vault'); if (!V) return SCREEN.start(); const k = await get('meta', 'keys'); if (k) { K = k; await load(); finish(); } else SCREEN.auf(); }
+  ortHash(); addEventListener('hashchange', () => { if (ortHash() && !V) SCREEN.rein(); });
+  try { await openDb(); V = await get('meta', 'vault'); if (!V) return ortGet() ? SCREEN.rein() : SCREEN.start(); const k = await get('meta', 'keys'); if (k) { K = k; await load(); finish(); } else SCREEN.auf(); }
   catch (e) { gate('<p>Der Speicher dieses Browsers ist nicht verfügbar. Im privaten Modus funktioniert Vorstart nicht zuverlässig.</p>', async () => {}); }
 })();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

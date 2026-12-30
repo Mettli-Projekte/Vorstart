@@ -11,12 +11,27 @@ Persönliches Athlete Operating System für Triathlon und Trailrunning: Training
 
 1. Dieses Repo über *Settings → Pages → `main` / `(root)`* ausliefern.
 2. Bei Supabase ein Projekt anlegen und `supabase/einrichten.sql` im SQL Editor ausführen.
-3. App öffnen, „Neu anfangen“, Passwort wählen, Wiederherstellungscode sichern.
-4. Unter *Profil und Daten → Mit Supabase verbinden* Projekt-URL und Publishable key eintragen. Das erste Gerät legt dabei ein zufälliges Geheimnis fest, ohne das niemand mehr Zugriff bekommt.
-5. Weitere Geräte: dort den Gerätecode anzeigen, hier „Weiteres Gerät verbinden“ wählen.
+3. App öffnen, „Zum ersten Mal hier“, Passwort wählen, Wiederherstellungscode sichern.
+4. Unter *Profil und Daten → Mit Supabase verbinden* Projekt-URL und Publishable key eintragen. Ab dann kommt nur noch hinein, wer sich mit dem Tresor-Passwort anmeldet.
+5. Dort „Anmeldung einschalten“, Passwort und Wiederherstellungscode einmal bestätigen und den Anmeldelink kopieren. Er gehört zusammen mit dem Passwort in den Passwortmanager.
 6. Garmin: `supabase/functions/garmin/index.ts` als Edge Function `garmin` anlegen, *Verify JWT* ausschalten, Secret `GARMIN_API_KEY` setzen, in der App „Garmin verbinden“.
 
-Alle Tabellen liegen in einem Schema, das über die Web-Schnittstelle nicht erreichbar ist. Gerätecode verloren und kein Gerät mehr verbunden: `update vorstart.intern set geraet = null;` im SQL Editor ausführen und neu verbinden.
+Alle Tabellen liegen in einem Schema, das über die Web-Schnittstelle nicht erreichbar ist.
+
+### Anmelden auf einem neuen Gerät
+
+| Was ist weg? | So geht es weiter |
+| --- | --- |
+| Nur das alte Gerät | Anmeldelink öffnen, Passwort eingeben. |
+| Das Passwort | Anmeldelink öffnen, „Passwort vergessen“, Wiederherstellungscode eingeben, neues Passwort setzen. |
+| Der Anmeldelink | Auf der Anmeldeseite stattdessen Projekt-URL und Publishable key aus dem Supabase-Dashboard eintragen, mit einem Leerzeichen dazwischen. |
+| Der Wiederherstellungscode | Unter *Profil und Daten* mit dem Passwort einen neuen erzeugen. |
+| Das Gerät, bevor die Anmeldung eingeschaltet war | Im SQL Editor `select vorstart.freigeben();` ausführen. Eine Stunde lang genügt dann das Passwort oder der Code. |
+| Passwort und Code | Die Daten sind verloren. Niemand kann sie öffnen. |
+
+Nach einem Verlust auf dem neuen Gerät „Andere Geräte abmelden“ wählen und das Passwort ändern.
+
+Der Anmeldelink enthält kein Geheimnis. Das Passwort verlässt das Gerät nicht: Gesendet wird ein mit PBKDF2 abgeleiteter Nachweis, gespeichert davon nur der SHA-256. Nach 10 Fehlversuchen ist die Anmeldung 15 Minuten gesperrt.
 
 Statt Supabase geht auch ein privates GitHub-Repo: im selben Dialog „Lieber GitHub nutzen“, Fine-grained Token nur für dieses Repo mit *Contents: Read and write*.
 
@@ -45,7 +60,7 @@ Der Code wurde automatisiert getestet, aber nicht von unabhängiger Seite sicher
 
 ## Abgleich
 
-Jeder Eintrag ist eine eigene Datei. Bei Konflikten gewinnt die neuere Fassung, Tageswerte zweier Geräte werden zusammengeführt. Die Uhren der Geräte sollten stimmen.
+Jeder Eintrag ist eine eigene Datei. Haben zwei Geräte denselben Eintrag geändert, werden die Felder zusammengeführt, bei Streit gilt das Neuere. Eine beschädigte Datei wird übersprungen und, falls das Gerät eine gute Fassung hat, ersetzt. Die Uhren der Geräte sollten stimmen.
 
 ## Dateien
 
@@ -55,6 +70,8 @@ Schriften: Hanken Grotesk und JetBrains Mono. ZIP-Import: fflate. Lizenzen liege
 
 Vorstart ist kein Medizinprodukt und ersetzt keine ärztliche Beratung.
 
-Garmin-Originale werden nach dem Einlesen nicht gelöscht, sondern verschlüsselt nach `garmin/archiv/` im Datenspeicher verschoben. Daraus lässt sich alles neu auswerten.
+Garmin-Originale werden nach dem Einlesen nicht gelöscht, sondern verschlüsselt nach `garmin/archiv/` im Datenspeicher verschoben. Daraus lässt sich alles neu auswerten. Einmal am Tag schaut der Abruf zurück: auf Einheiten der letzten 60 Tage, die du in Garmin Connect geändert hast, und auf Tage der letzten 30 Tage, deren Daten erst später ankamen.
+
+Bei jeder neuen Version die Nummer in `sw.js` und in den Skript-Adressen in `index.html` gemeinsam erhöhen.
 
 `lex.js` ist das Lexikon: zu jedem Garmin-Wert, was er ist, was er bedeutet, was gut oder schlecht ist, was üblich ist und woher die Angabe stammt. Unbekannte Felder werden angezeigt und als unbekannt gekennzeichnet.

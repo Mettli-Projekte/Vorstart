@@ -1,7 +1,8 @@
 -- Vorstart: einmal im SQL Editor des eigenen Supabase-Projekts ausführen. Mehrfaches Ausführen schadet nicht.
 -- Gespeichert wird nur Chiffrat. Der Schlüssel dazu verlässt deine Geräte nicht.
 -- Die Tabellen liegen in einem Schema, das über die Web-Schnittstelle nicht erreichbar ist.
--- Zugang gibt es nur über die Funktionen vs_*, jede verlangt das Gerätegeheimnis der App.
+-- Zugang gibt es nur über die Funktionen vs_*. Jedes Gerät hat ein eigenes Geheimnis und bekommt es durch Anmeldung mit dem Tresor-Passwort.
+-- Das Passwort selbst kommt hier nie an, nur ein daraus abgeleiteter Nachweis, und davon liegt nur der SHA-256 in der Tabelle.
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
 
@@ -25,12 +26,16 @@ create table if not exists vorstart.intern (
   anstoss timestamptz,
   stand_at timestamptz, voll boolean not null default false, code text);
 insert into vorstart.intern default values on conflict do nothing;
+alter table vorstart.intern add column if not exists login bytea, add column if not exists notfall bytea,  -- SHA-256 der Nachweise aus Passwort und Wiederherstellungscode
+  add column if not exists fehl int not null default 0, add column if not exists fehl_ab timestamptz, add column if not exists frei_bis timestamptz;
+create table if not exists vorstart.geraete (h bytea primary key, seit timestamptz not null default now());
+alter table vorstart.geraete enable row level security;
 alter table vorstart.dateien enable row level security;
 alter table vorstart.intern enable row level security;
 
 create or replace function vorstart.pruefen(g text) returns void language plpgsql stable set search_path = '' as $$
 begin
-  if g is null or length(g) < 43 or not exists (select 1 from vorstart.intern i where i.geraet = sha256(convert_to(g, 'UTF8'))) then
+  if g is null or length(g) < 43 or not exists (select 1 from vorstart.intern i where i.geraet = sha256(convert_to(g, 'UTF8'))) and not exists (select 1 from vorstart.geraete d where d.h = sha256(convert_to(g, 'UTF8'))) then
     raise exception 'zugang' using errcode = '28000';
   end if;
 end $$;
@@ -49,6 +54,11 @@ begin
       insert into vorstart.dateien (pfad, sha, inhalt) values (x->>'p', x->>'s', vorstart.rein(x->>'p', x->>'c'))
       on conflict (pfad) do update set sha = excluded.sha, inhalt = excluded.inhalt, geaendert = now();
     elsif x->>'s' is not null then
+      -- Archivieren heißt umbenennen: schnell auch bei großen Dateien, der Inhalt wird nicht kopiert
+      if x->>'p' like 'garmin/archiv/%' and exists (select 1 from vorstart.dateien d where d.pfad = replace(x->>'p', 'garmin/archiv/', 'garmin/in/') and d.sha = x->>'s') then
+        delete from vorstart.dateien where pfad = x->>'p';
+        update vorstart.dateien set pfad = x->>'p', geaendert = now() where pfad = replace(x->>'p', 'garmin/archiv/', 'garmin/in/'); continue;
+      end if;
       insert into vorstart.dateien (pfad, sha, inhalt) select x->>'p', d.sha, d.inhalt from vorstart.dateien d where d.sha = x->>'s' limit 1
       on conflict (pfad) do update set sha = excluded.sha, inhalt = excluded.inhalt, geaendert = now();
       if not found then raise exception 'original fehlt'; end if;
@@ -62,16 +72,64 @@ end $$;
 create or replace function public.vs_koppeln(g text, url text) returns text language plpgsql security definer set search_path = '' as $$
 begin
   if g is null or length(g) < 43 then raise exception 'zugang' using errcode = '28000'; end if;
-  update vorstart.intern i set geraet = sha256(convert_to(g, 'UTF8')), url = vs_koppeln.url where i.geraet is null and vs_koppeln.url ~ '^https://[a-z0-9]+\.supabase\.co$';
+  update vorstart.intern i set geraet = sha256(convert_to(g, 'UTF8')), url = vs_koppeln.url where i.geraet is null and i.login is null and not exists (select 1 from vorstart.geraete) and vs_koppeln.url ~ '^https://[a-z0-9]+\.supabase\.co$';
   if found then return 'neu'; end if;
   perform vorstart.pruefen(g); return 'ok';
+end $$;
+-- Anmeldung auf einem neuen Gerät: g ist das neue Gerätegeheimnis, beweis wird aus Passwort oder Wiederherstellungscode abgeleitet.
+-- Nach 10 Fehlversuchen ist die Anmeldung 15 Minuten gesperrt. Schon angemeldete Geräte merken davon nichts.
+create or replace function public.vs_anmelden(g text, art text, beweis text) returns jsonb language plpgsql security definer set search_path = '' as $$
+declare i vorstart.intern; b bytea; t text;
+begin
+  if g is null or length(g) < 43 or beweis is null or length(beweis) < 43 or art not in ('pass', 'code') then raise exception 'zugang' using errcode = '28000'; end if;
+  select * into i from vorstart.intern for update; b := sha256(convert_to(beweis, 'UTF8'));
+  select convert_from(inhalt, 'UTF8') into t from vorstart.dateien where pfad = 'tresor.json';
+  if i.fehl >= 10 and i.fehl_ab > now() - interval '15 minutes' then return jsonb_build_object('warte', ceil(extract(epoch from i.fehl_ab + interval '15 minutes' - now()) / 60)); end if;
+  if t is null then return jsonb_build_object('leer', true); end if;
+  if b = (case art when 'pass' then i.login else i.notfall end) then
+    insert into vorstart.geraete (h) values (sha256(convert_to(g, 'UTF8'))) on conflict do nothing;
+    update vorstart.intern set fehl = 0, fehl_ab = null where eins; return jsonb_build_object('tresor', t);
+  end if;
+  if i.frei_bis > now() then return jsonb_build_object('frei', t); end if;
+  if (case art when 'pass' then i.login else i.notfall end) is null then return jsonb_build_object('fehlt', true); end if;
+  update vorstart.intern set fehl = case when fehl_ab > now() - interval '15 minutes' then fehl + 1 else 1 end, fehl_ab = now() where eins returning fehl into i.fehl;
+  return jsonb_build_object('falsch', true, 'rest', greatest(0, 10 - i.fehl));
+end $$;
+-- Nur während einer Freigabe: Das Gerät hat den Tresor mit dem Passwort geöffnet und legt die Anmeldung neu fest
+create or replace function public.vs_freigabe(g text, login text, notfall text) returns boolean language plpgsql security definer set search_path = '' as $$
+begin
+  if g is null or length(g) < 43 or vs_freigabe.login is null or length(vs_freigabe.login) < 43 or length(vs_freigabe.notfall) < 43 then raise exception 'zugang' using errcode = '28000'; end if;
+  update vorstart.intern i set login = sha256(convert_to(vs_freigabe.login, 'UTF8')), notfall = coalesce(sha256(convert_to(vs_freigabe.notfall, 'UTF8')), i.notfall), frei_bis = null, fehl = 0, fehl_ab = null where i.frei_bis > now();
+  if not found then return false; end if;
+  insert into vorstart.geraete (h) values (sha256(convert_to(g, 'UTF8'))) on conflict do nothing; return true;
+end $$;
+-- Ein angemeldetes Gerät hinterlegt den Nachweis, zum Beispiel nach einem Passwortwechsel
+create or replace function public.vs_login(g text, login text, notfall text) returns boolean language plpgsql security definer set search_path = '' as $$
+begin perform vorstart.pruefen(g);
+  if vs_login.login is null or length(vs_login.login) < 43 or length(vs_login.notfall) < 43 then raise exception 'nachweis'; end if;
+  update vorstart.intern i set login = sha256(convert_to(vs_login.login, 'UTF8')), notfall = coalesce(sha256(convert_to(vs_login.notfall, 'UTF8')), i.notfall), frei_bis = null where eins; return true;
+end $$;
+-- Alle anderen Geräte abmelden, zum Beispiel nach einem Verlust
+create or replace function public.vs_abmelden(g text) returns int language plpgsql security definer set search_path = '' as $$
+declare n int; m bytea := sha256(convert_to(g, 'UTF8'));
+begin perform vorstart.pruefen(g);
+  delete from vorstart.geraete where h <> m; get diagnostics n = row_count;
+  insert into vorstart.geraete (h) values (m) on conflict do nothing;
+  update vorstart.intern i set geraet = m where i.geraet is distinct from m; if found then n := n + 1; end if; return n;
+end $$;
+-- Notausgang für den Besitzer des Projekts, nur im SQL Editor: select vorstart.freigeben();
+-- Danach reicht eine Stunde lang das Tresor-Passwort (oder der Wiederherstellungscode), um ein Gerät neu anzumelden.
+create or replace function vorstart.freigeben(minuten int default 60) returns text language plpgsql set search_path = '' as $$
+begin
+  update vorstart.intern set frei_bis = now() + make_interval(mins => least(greatest(minuten, 1), 2880)), fehl = 0, fehl_ab = null where eins;
+  return 'Freigegeben bis ' || to_char((select frei_bis from vorstart.intern) at time zone 'Europe/Berlin', 'DD.MM. HH24:MI') || ' Uhr';
 end $$;
 create or replace function public.vs_stand(g text) returns bigint language plpgsql security definer set search_path = '' as $$
 begin perform vorstart.pruefen(g); return (select version from vorstart.intern); end $$;
 create or replace function public.vs_liste(g text) returns jsonb language plpgsql security definer set search_path = '' as $$
 begin perform vorstart.pruefen(g);
   return jsonb_build_object('v', (select version from vorstart.intern), 'd', coalesce((select jsonb_agg(jsonb_build_array(pfad, sha)) from vorstart.dateien), '[]'::jsonb),
-    'mb', round(pg_database_size(current_database()) / 1048576.0));
+    'mb', round(pg_database_size(current_database()) / 1048576.0), 'login', (select jsonb_build_array(login is not null, notfall is not null) from vorstart.intern));
 end $$;
 create or replace function public.vs_lesen(g text, s text[]) returns jsonb language plpgsql security definer set search_path = '' as $$
 begin perform vorstart.pruefen(g);
@@ -122,4 +180,6 @@ do $$ declare f text; begin
   end loop;
 end $$;
 select cron.schedule('vorstart-garmin', '*/2 * * * *', 'select vorstart.anstossen(false)');
+-- Das Protokoll des Zeitplans wächst sonst ohne Ende und füllt die Datenbank
+select cron.schedule('vorstart-aufraeumen', '17 3 * * *', $$delete from cron.job_run_details where end_time < now() - interval '3 days'$$);
 notify pgrst, 'reload schema';

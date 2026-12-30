@@ -31,7 +31,7 @@ function weekHours(i, prof) {
 
 function buildPlan(prof) {
   if (!prof || !prof.raceDate) return { weeks: [], sessions: [] };
-  const last = monday(prof.raceDate), start = prof.planStart || add(last, -7 * (N - 1));
+  const last = monday(prof.raceDate), off = diff(last, prof.raceDate), start = prof.planStart || add(last, -7 * (N - 1));
   const weeks = [], sessions = [], longs = prof.longRun ? [prof.longRun] : [];
   const mix = clamp(((prof.longRun || 60) - 60) / 75, 0, 1), LR = LONGRUN.map((x, i) => x + (LONGHI[i] - x) * mix);
   const w = p => prof.ftp ? Math.round(prof.ftp * p) : null;
@@ -42,6 +42,7 @@ function buildPlan(prof) {
     const ph = phaseOf(i), dl = isDeload(i), H = weekHours(i, prof), wk = [];
     const cap = prof.weekdayMax || 60;
     const put = (d, sport, title, min, IF, o) => {
+      if (d < 5 && min > cap) { min = Math.max(cap, o && o.test ? 50 : 0); if (o && (o.mod || 0) + (o.high || 0) > min * .8 && !o.test) o = { ...o, mod: Math.round((o.mod || 0) * .7), high: Math.round((o.high || 0) * .7) }; } /* deine Werktagsgrenze gilt für jede Einheit */
       if (min < 10) return;
       const id = 'w' + pad(i + 1) + '-' + d + sport + (o && o.sfx || '');
       wk.push(Object.assign({ id, week: i, date: add(mon, d), sport, title, min: r5(min), IF, mod: 0, high: 0, load: Math.round(min / 60 * IF * IF * 100), key: false }, o));
@@ -81,7 +82,7 @@ function buildPlan(prof) {
       const test = i === 11 || i === 19;
       const vo2 = block === 1 && ph === 'Aufbau';
       const db = test ? 60 : dl ? 45 : cap + (ph === 'Aufbau' || ph === 'Spitze' ? 5 : 0);
-      if (test) put(3, 'bike', 'FTP-Test, 20 Minuten', db, .85, { key: true, high: 20, zone: 'maximal gleichmäßig', purpose: 'Leistungszonen prüfen. Neue FTP = 95 % der 20-Minuten-Leistung (Näherung).', steps: ['20 min einfahren mit 3 Antritten', '20 min so hart wie gleichmäßig möglich', 'ausfahren'] });
+      if (test) put(3, 'bike', 'FTP-Test, 20 Minuten', db, .85, { test: true, key: true, high: 20, zone: 'maximal gleichmäßig', purpose: 'Leistungszonen prüfen. Neue FTP = 95 % der 20-Minuten-Leistung (Näherung).', steps: ['20 min einfahren mit 3 Antritten', '20 min so hart wie gleichmäßig möglich', 'ausfahren'] });
       else if (dl) put(3, 'bike', 'Rad locker', db, .62, { zone: watts(.56, .7), purpose: 'Entlastung.', steps: ['locker, hohe Trittfrequenz'] });
       else if (vo2) { const m = 4; put(3, 'bike', 'VO₂max-Intervalle', db, .86, { key: true, high: 5 * m, zone: watts(1.06, 1.15), purpose: 'Kleiner harter Anteil auf dem Rad, wo er die Gelenke am wenigsten belastet.', steps: ['12 min einfahren mit 3 Antritten', `5 × ${m} min bei ${watts(1.06, 1.15)}, 3 min locker`, 'ausfahren'] }); }
       else if (ph === 'Grundlage') { const m = 8 + block * 2; put(3, 'bike', 'Sweet Spot', db, .8, { key: true, mod: 3 * m, zone: watts(.88, .94), purpose: 'Viel Reiz nahe der FTP in kurzer Zeit.', steps: ['10 min einfahren', `3 × ${m} min bei ${watts(.88, .94)}, 4 min locker`, 'ausfahren'] }); }
@@ -111,6 +112,12 @@ function buildPlan(prof) {
       put(6, 'bike', 'Rad locker', extra >= 20 ? extra : 0, .6, { sfx: 'E', zone: watts(.56, .66), purpose: 'Umfang mit wenig Stoßbelastung.', steps: ['flach und locker'] });
     }
     wk.forEach(s => { s.phase = ph; s.plannedDate = s.date; });
+    /* Der Plan rechnet mit einem Rennen am Sonntag. Liegt es früher, rückt die Rennwoche nach vorn und nichts landet am oder nach dem Renntag. */
+    if (off < 6 && i >= N - 2) for (const s of [...wk]) {
+      if (s.sport === 'race') continue; if (i === N - 1) s.date = s.plannedDate = add(s.date, off - 6);
+      const left = diff(s.date, prof.raceDate); if (left < 1 || s.date < mon) wk.splice(wk.indexOf(s), 1);
+      else if (i === N - 2 && left <= 5 && s.min > 60) { s.load = Math.round(s.load * 60 / s.min); s.min = 60; s.mod = Math.min(s.mod, 15); s.key = false; s.steps = ['locker und nur eine Stunde, das Rennen ist nah']; }
+    }
     weeks.push({ i, n: i + 1, start: mon, phase: ph, deload: dl, min: wk.reduce((s, x) => s + x.min, 0) });
     sessions.push(...wk.filter(s => s.date >= start));
   }
@@ -124,16 +131,20 @@ const BT = { 0: [1, 'getUint8', 255], 1: [1, 'getInt8', 127], 2: [1, 'getUint8',
 function* fitMsgs(buf) {
   const dv = new DataView(buf);
   if (dv.byteLength < 14 || String.fromCharCode(dv.getUint8(8), dv.getUint8(9), dv.getUint8(10), dv.getUint8(11)) !== '.FIT') throw new Error('Keine gültige FIT-Datei');
-  let p = dv.getUint8(0); const end = Math.min(dv.byteLength, p + dv.getUint32(4, true)), defs = {}, dname = {}; let lastTs = 0;
+  let p = dv.getUint8(0); const size = dv.getUint32(4, true), end = Math.min(dv.byteLength, size ? p + size : dv.byteLength), defs = {}, dname = {}; let lastTs = 0, n = 0;
   const rd = (q, size, type, le) => { if (type === 7) { let t = ''; const u = new Uint8Array(buf, q, size), z = u.indexOf(0); t = new TextDecoder().decode(z < 0 ? u : u.subarray(0, z)); return t ? [t] : []; } if (type === 0x8e || type === 0x8f || type === 0x90) { const l = []; for (let k = 0; k + 8 <= size; k += 8) { const v = type === 0x8e ? dv.getBigInt64(q + k, le) : dv.getBigUint64(q + k, le); l.push(v === (type === 0x8e ? 0x7fffffffffffffffn : type === 0x90 ? 0n : 0xffffffffffffffffn) ? null : Number(v)); } return l; } const b = BT[type]; if (!b || size < b[0]) return []; const l = []; for (let k = 0; k + b[0] <= size; k += b[0]) { const v = dv[b[1]](q + k, le); l.push(v !== b[2] && Number.isFinite(v) ? v : null); } return l; };
   while (p < end) {
+    let msg; try { msg = one(); } catch (e) { if (n < 10) throw new Error('FIT-Datei beschädigt'); return; } /* Aufzeichnung mitten im Schreiben abgebrochen: alles davor zählt */
+    if (msg) { n++; yield msg; }
+  }
+  function one() {
     const h = dv.getUint8(p++); let local, cts = null;
     if (h & 0x80) { local = (h >> 5) & 3; const o = h & 31; cts = lastTs + ((o - (lastTs & 31)) & 31); }
     else if (h & 0x40) {
       const le = dv.getUint8(p + 1) === 0, num = dv.getUint16(p + 2, le), nf = dv.getUint8(p + 4); p += 5;
       const f = []; for (let k = 0; k < nf; k++, p += 3) f.push([dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2)]);
       const dev = []; if (h & 0x20) { const nd = dv.getUint8(p++); for (let k = 0; k < nd; k++, p += 3) dev.push([dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2)]); }
-      defs[h & 15] = { le, num, f, dev }; continue;
+      defs[h & 15] = { le, num, f, dev }; return null;
     } else local = h & 15;
     const d = defs[local]; if (!d) throw new Error('FIT-Datei beschädigt');
     const m = {};
@@ -141,7 +152,7 @@ function* fitMsgs(buf) {
     for (const [id, size, di] of d.dev) { const f = dname[di + '/' + id], l = f ? rd(p, size, f.t, d.le).filter(x => x != null) : []; l.forEach((v, j) => { (m.$ ||= {})[f.n + (f.x || '') + (j ? ' #' + (j + 1) : '') + (f.u ? ' (' + f.u + ')' : '')] = typeof v === 'number' ? v / (f.s || 1) - (f.o || 0) : v; }); p += size; }
     if (d.num === 206 && m._ && m._[3]) { const id = m[0] + '/' + m[1], tw = Object.entries(dname).filter(([k, x]) => k !== id && x.n === m._[3] && x.u === m._[8]).length; dname[id] = { t: m[2], n: m._[3], u: m._[8], s: m[6], o: m[7], x: tw ? ' App ' + (tw + 1) : '' }; }
     if (m[253] != null) lastTs = m[253]; else if (cts != null) { m[253] = cts; lastTs = cts; }
-    yield { num: d.num, m };
+    return { num: d.num, m };
   }
 }
 /* Originaldatei vollständig als Tabelle: { Nachricht: [{Feld: Wert}] } */
@@ -170,7 +181,8 @@ function fieldStats(list, num) {
     if (m.$) for (const [n, v] of Object.entries(m.$)) if (typeof v === 'number') add(n, v); else if (v) T[n] = String(v); }
   const o = {}; for (const [n, s] of Object.entries(S)) o[n] = s[3] === 1 || s[1] === s[2] ? rnd(s[2]) : [rnd(s[0] / s[3]), rnd(s[1]), rnd(s[2]), s[3]]; return { o, T };
 }
-function parseFit(buf) {
+/* w: { sport, trail } überstimmt die Datei, wenn du die Sportart in Garmin Connect geändert hast. Nur bei einer einzelnen Einheit. */
+function parseFit(buf, w) {
   const recs = [], sess = [], lens = [], sets = [], laps = [], rr = [], X = {}, rest = {}, q = (v, k) => v != null ? v / k : null;
   for (const { num, m } of fitMsgs(buf)) {
     if (num !== 20 && num !== 18 && num !== 78) (rest[num] ||= []).push(m);
@@ -185,10 +197,10 @@ function parseFit(buf) {
   if (!sess.length && !recs.length) throw new Error('Die FIT-Datei enthält keine Aktivität');
   const out = [];
   for (const s of sess.length ? sess : [{}]) {
-    const t0 = s[2] != null ? s[2] + FIT_EPOCH : recs[0].ts, el = s[7] != null ? s[7] / 1000 : null;
-    const sport = fitSport(s[5], s[6]); if (!sport) continue;
+    if (s[2] == null && !recs.length) continue; const t0 = s[2] != null ? s[2] + FIT_EPOCH : recs[0].ts, el = s[7] != null ? s[7] / 1000 : null;
+    let sport = fitSport(s[5], s[6]), trail = s[6] === 3; if (!sport) continue; if (w && w.sport && sess.length < 2) { sport = w.sport; trail = !!w.trail; }
     const rs = sess.length > 1 && el ? recs.filter(r => r.ts >= t0 && r.ts <= t0 + el) : recs;
-    out.push(makeActivity(rs, { t0, sport, trail: s[6] === 3, tm: s[8] != null ? s[8] / 1000 : null, dist: s[9] != null ? s[9] / 100 : null, kcal: s[11], hr: s[16], hrMax: s[17], asc: s[22], pw: s[20], src: 'FIT-Datei',
+    out.push(makeActivity(rs, { t0, sport, trail, tm: s[8] != null ? s[8] / 1000 : null, dist: s[9] != null ? s[9] / 100 : null, kcal: s[11], hr: s[16], hrMax: s[17], asc: s[22], pw: s[20], src: 'FIT-Datei',
       ses: { te: q(s[24], 10), ate: q(s[137], 10), tl: s[168] != null && s[168] > 0 ? s[168] / 65536 : null, tc: q(s[57], 1), tcx: q(s[58], 1), ct: q(s[91], 10), vo: q(s[89], 10), vr: q(s[132], 100), sl: q(s[134], 10), stb: q(s[133], 100), rp: s[37] != null && s[37] & 32768 ? (s[37] & 16383) / 100 : null, cad: q(s[18], 1), re: s[169] != null ? s[169] / 100 : q(s[147], 1), pool: s[44] != null ? s[44] / 100 : null },
       rr: sess.length > 1 ? null : rr, x: X, all: s, rest, laps: laps.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH < t0 + el - 1)),
       lens: lens.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH <= t0 + el + 5)), sets }));
@@ -199,7 +211,7 @@ function parseFit(buf) {
 function fitSport(s, sub) {
   if (s === 3) return null;
   if (s === 1) return 'run'; if (s === 2 || s === 21) return 'bike'; if (s === 5) return 'swim';
-  if (s === 10 || s === 4 && sub === 20) return 'strength';
+  if (sub === 20 || s === 10 && !sub) return 'strength'; /* Yoga, Pilates und Cardio sind keine Krafteinheit */
   return 'other';
 }
 
@@ -210,7 +222,7 @@ const num = v => { const n = parseFloat(v); return v == null || !Number.isFinite
 function parseXml(text, kind) {
   const x = new DOMParser().parseFromString(text, 'application/xml');
   if (x.getElementsByTagName('parsererror').length) throw new Error('Datei ist nicht lesbar');
-  const guess = s => /run|lauf|trail|hik/i.test(s) ? 'run' : /bik|cycl|rad|ride/i.test(s) ? 'bike' : /swim|schwimm/i.test(s) ? 'swim' : 'other';
+  const guess = s => /hik|walk|wander|spazier/i.test(s) ? 'other' : /run|lauf|trail/i.test(s) ? 'run' : /bik|cycl|rad|ride/i.test(s) ? 'bike' : /swim|schwimm/i.test(s) ? 'swim' : 'other';
   const pts = (list, gpx) => {
     let dist = 0, prev = null;
     return [...list].map(e => {
@@ -222,7 +234,7 @@ function parseXml(text, kind) {
     }).filter(r => Number.isFinite(r.ts));
   };
   const out = [];
-  if (kind === 'gpx') for (const t of x.getElementsByTagNameNS('*', 'trk')) { const r = pts(t.getElementsByTagNameNS('*', 'trkpt'), true); if (r.length > 1) out.push(makeActivity(r, { t0: r[0].ts, sport: guess((txt(t, 'type') || '') + ' ' + (txt(t, 'name') || '')), trail: /trail/i.test(txt(t, 'type') || ''), src: 'GPX-Datei' })); }
+  if (kind === 'gpx') for (const t of x.getElementsByTagNameNS('*', 'trk')) { const r = pts(t.getElementsByTagNameNS('*', 'trkpt'), true); if (r.length > 1) out.push(makeActivity(r, { t0: r[0].ts, sport: (q => q !== 'other' ? q : guess(txt(t, 'type') ? '' : txt(t, 'name') || ''))(guess(txt(t, 'type') || '')), trail: /trail/i.test(txt(t, 'type') || ''), src: 'GPX-Datei' })); }
   else for (const a of x.getElementsByTagNameNS('*', 'Activity')) {
     const r = pts(a.getElementsByTagNameNS('*', 'Trackpoint'), false); let tm = 0, kc = 0;
     for (const l of a.getElementsByTagNameNS('*', 'Lap')) { tm += num(txt(l, 'TotalTimeSeconds')) || 0; kc += num(txt(l, 'Calories')) || 0; }
@@ -347,7 +359,7 @@ function makeActivity(recs, m) {
   /* Werte von Zusatzsensoren (Connect IQ). Bekannte Wärmewerte bekommen feste Namen, alles andere bleibt unter seinem eigenen. */
   const ZK = k => { const q = k.toLowerCase(); return /^est\b.*(core|body).*temp|estimat.*temp/.test(q) ? 'et' : /skin.*temp/.test(q) ? 'ht' : /heat.*strain|\bhsi\b/.test(q) ? 'hsi' : /core.*temp|body.*temp/.test(q) && !/quality|reserved/.test(q) ? 'kt' : null; }, OKZ = { et: v => v > 33 && v < 43, kt: v => v > 33 && v < 43, ht: v => v > 15 && v < 45, hsi: v => v >= 0 && v <= 20 }, extra = {};
   for (const x of A) { const q = x.q, w = {}; if (q.core != null && OKZ.kt(q.core)) w.kt = q.core; if (q.z) for (const [k, v] of Object.entries(q.z)) if (typeof v === 'number' && Number.isFinite(v)) { const id = ZK(k); if (id && OKZ[id](v)) w[id] ??= v; (extra[k] ||= []).push(v); (w.o ||= {})[k] = v; } x.w = w; }
-  { const sec = k => A.filter(x => x.w[k] != null), R = (v, n = 100) => Math.round(v * n) / n, st = k => { const l = sec(k), T = l.reduce((q, x) => q + (x.dt || 0), 0); if (l.length < 10 || T < 120) return null; const v = l.map(x => x.w[k]); return { avg: R(l.reduce((q, x) => q + x.w[k] * (x.dt || 0), 0) / T), max: R(Math.max(...v)), min: R(Math.min(...v)), start: R(v[0]), end: R(v[v.length - 1]) }; }, h = { core: st('kt'), skin: st('ht'), hsi: st('hsi'), est: st('et') };
+  { const sec = k => A.filter(x => x.w[k] != null), R = (v, n = 100) => Math.round(v * n) / n, st = k => { const l = sec(k), T = l.reduce((q, x) => q + (x.dt || 0), 0); if (l.length < 10 || T < 120) return null; const v = l.map(x => x.w[k]); return { avg: R(l.reduce((q, x) => q + x.w[k] * (x.dt || 0), 0) / T), max: R(v.reduce((a, b) => a > b ? a : b)), min: R(v.reduce((a, b) => a < b ? a : b)), start: R(v[0]), end: R(v[v.length - 1]) }; }, h = { core: st('kt'), skin: st('ht'), hsi: st('hsi'), est: st('et') };
     if (h.hsi) { const z = [0, 0, 0, 0]; for (const x of sec('hsi')) z[x.w.hsi < 1 ? 0 : x.w.hsi < 3 ? 1 : x.w.hsi < 7 ? 2 : 3] += x.dt || 0; h.hsi.z = z.map(t => Math.round(t / 6) / 10); } for (const k of Object.keys(h)) if (!h[k]) delete h[k]; if (h.core || h.skin || h.hsi || h.est) act.hitze = h;
     const ks = Object.keys(extra), ext = (v, f) => v.reduce((a, b) => f(a, b)); if (ks.length) act.zus = Object.fromEntries(ks.map(k => [k, { avg: R(mean(extra[k])), max: R(ext(extra[k], (a, b) => a > b ? a : b)), min: R(ext(extra[k], (a, b) => a < b ? a : b)), n: extra[k].length }])); }
   { const mh = []; for (const x of A) if (x.hr) { const i = Math.floor(x.t / 60); (mh[i] ||= [0, 0]); mh[i][0] += x.hr; mh[i][1]++; } const h = Array.from(mh, x => x ? x[0] / x[1] : null); if (h.filter(Boolean).length >= 10) { const T = coreTemp(h), R = x => Math.round(x * 100) / 100; act.kt = { max: R(Math.max(...T)), end: R(T[T.length - 1]), h38: T.filter(x => x >= 38.5).length }; } }
@@ -413,6 +425,7 @@ function load(a, p) {
     return { v: R(v), k: 'berechnet', s: 'Pulsdaten und Schwellenpuls aus deinem Profil', f: 'Summe aus Zeit × (Puls ÷ Schwellenpuls)² × 100. Vereinfachte Pulsvariante, weicht vom Garmin-Wert ab.' };
   }
   if (a.rpe) return { v: R(h * (.5 + a.rpe * .05) ** 2 * 100), k: 'geschätzt', s: 'Dein Anstrengungswert ' + a.rpe + ' von 10', f: 'Stunden × (0,5 + 0,05 × Anstrengung)² × 100. Eigene Faustformel.' };
+  if (p.lthr && (a.hist || a.hr)) return { v: R(cardio(a, p)), k: 'geschätzt', s: 'Puls und Schwellenpuls, weil dein Anstrengungswert fehlt', f: 'Summe aus Zeit × (Puls ÷ Schwellenpuls)² × 100. Bei Schwimmen, Kraft und Gehen ungenauer als beim Laufen. Trägst du deine Anstrengung ein, zählt sie.' };
   return null;
 }
 function fitness(acts, p, today) {
@@ -484,7 +497,7 @@ const GE = .215;
 const split = q => { q = clamp(q, .7, .9965); const c = Math.max(0, 4.21 * q - 2.962) * 4.07, f = Math.max(0, 1.695 - 1.701 * q) * 9.75; return c / (c + f); };
 function rer(pct, min, p, x) { const cap = Math.min(pct, 64), m = p.sex === 'w' ? 0 : 1, d = x.during || 0; let q = .912 + .0058 * x.cho - .0129 * x.fat + .0002 * 50 + .0007 * d - .0004 * min + .0008 * cap + .0328 * m - .0012 * (p.age || 40) - .0013 * x.vo2 + 6e-7 * min * d - .0004 * m * d; if (pct > 64) q += (1 - q) * Math.min(1, (pct - 64) / 25); return clamp(q, .72, 1); }
 function fuel(a, p, x) {
-  const avg = a.pw || (a.alle || {}).avgPower, kj = a.sport === 'bike' && avg ? avg * a.min * .06 : null, kcal = kj ? kj / 4.184 / GE : a.kcal || (p.weight ? burn(a.sport, a.min, p.weight) + p.weight * a.min / 60 : null); if (!kcal || !a.min) return null;
+  const avg = a.pw, kj = a.sport === 'bike' && avg ? avg * a.min * .06 : null, kcal = kj ? kj / 4.184 / GE : a.kcal || (p.weight ? burn(a.sport, a.min, p.weight) + p.weight * a.min / 60 : null); if (!kcal || !a.min) return null;
   const from = kj ? 'Leistungsmesser' : a.kcal ? 'Kalorien der Uhr' : 'Schätzung aus Sportart und Dauer', pc = h => clamp((h - x.rest) / (p.lthr - x.rest) * 85, 20, 105); let B;
   if (p.lthr && a.hist) B = Object.entries(a.hist).map(([h, s]) => [pc(+h), +s]); else if (p.lthr && a.hr) B = [[pc(a.hr), 1]]; else if (avg && p.ftp && a.sport === 'bike') B = [[clamp(avg / p.ftp * 85, 20, 105), 1]]; else return { kcal: Math.round(kcal), from, c: null };
   const W = B.reduce((s, b) => s + b[0] * b[1], 0), share = o => B.reduce((s, b) => s + b[0] * b[1] / W * split(rer(b[0], a.min / 2, p, x) + o), 0), c = share(0), R = Math.round;

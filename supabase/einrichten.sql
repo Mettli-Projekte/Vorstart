@@ -29,6 +29,11 @@ insert into vorstart.intern default values on conflict do nothing;
 alter table vorstart.intern add column if not exists login bytea, add column if not exists notfall bytea,  -- SHA-256 der Nachweise aus Passwort und Wiederherstellungscode
   add column if not exists fehl int not null default 0, add column if not exists fehl_ab timestamptz, add column if not exists frei_bis timestamptz;
 create table if not exists vorstart.geraete (h bytea primary key, seit timestamptz not null default now());
+-- In welchem Stand eine Datei zuletzt geändert wurde. So muss die App nur Änderungen abfragen und nicht jedes Mal die ganze Liste.
+alter table vorstart.dateien add column if not exists stand bigint not null default 0;
+create index if not exists dateien_stand on vorstart.dateien (stand);
+alter table vorstart.intern add column if not exists ab bigint;
+update vorstart.intern set ab = version where ab is null;
 alter table vorstart.geraete enable row level security;
 alter table vorstart.dateien enable row level security;
 alter table vorstart.intern enable row level security;
@@ -48,23 +53,24 @@ create or replace function vorstart.raus(p text, b bytea) returns text language 
 create or replace function vorstart.eintragen(e jsonb) returns bigint language plpgsql set search_path = '' as $$
 declare x jsonb; v bigint;
 begin
+  update vorstart.intern set version = version + 1 where eins returning version into v;
   for x in select * from jsonb_array_elements(e) loop
     if x->>'p' !~ '^(tresor\.json|d/[0-9a-f]{64}|garmin/(tresor-pub|stand)\.json|garmin/(in|archiv)/[0-9a-f]{40}\.bin)$' then raise exception 'pfad'; end if;
     if x ? 'c' then
-      insert into vorstart.dateien (pfad, sha, inhalt) values (x->>'p', x->>'s', vorstart.rein(x->>'p', x->>'c'))
-      on conflict (pfad) do update set sha = excluded.sha, inhalt = excluded.inhalt, geaendert = now();
+      insert into vorstart.dateien (pfad, sha, inhalt, stand) values (x->>'p', x->>'s', vorstart.rein(x->>'p', x->>'c'), v)
+      on conflict (pfad) do update set sha = excluded.sha, inhalt = excluded.inhalt, stand = v, geaendert = now();
     elsif x->>'s' is not null then
       -- Archivieren heißt umbenennen: schnell auch bei großen Dateien, der Inhalt wird nicht kopiert
       if x->>'p' like 'garmin/archiv/%' and exists (select 1 from vorstart.dateien d where d.pfad = replace(x->>'p', 'garmin/archiv/', 'garmin/in/') and d.sha = x->>'s') then
         delete from vorstart.dateien where pfad = x->>'p';
-        update vorstart.dateien set pfad = x->>'p', geaendert = now() where pfad = replace(x->>'p', 'garmin/archiv/', 'garmin/in/'); continue;
+        update vorstart.dateien set pfad = x->>'p', stand = v, geaendert = now() where pfad = replace(x->>'p', 'garmin/archiv/', 'garmin/in/'); continue;
       end if;
-      insert into vorstart.dateien (pfad, sha, inhalt) select x->>'p', d.sha, d.inhalt from vorstart.dateien d where d.sha = x->>'s' limit 1
-      on conflict (pfad) do update set sha = excluded.sha, inhalt = excluded.inhalt, geaendert = now();
+      insert into vorstart.dateien (pfad, sha, inhalt, stand) select x->>'p', d.sha, d.inhalt, v from vorstart.dateien d where d.sha = x->>'s' limit 1
+      on conflict (pfad) do update set sha = excluded.sha, inhalt = excluded.inhalt, stand = v, geaendert = now();
       if not found then raise exception 'original fehlt'; end if;
     else delete from vorstart.dateien where pfad = x->>'p'; end if;
   end loop;
-  update vorstart.intern set version = version + 1 where eins returning version into v; return v;
+  return v;
 end $$;
 
 -- ---------- Für die App ----------
@@ -130,6 +136,14 @@ create or replace function public.vs_liste(g text) returns jsonb language plpgsq
 begin perform vorstart.pruefen(g);
   return jsonb_build_object('v', (select version from vorstart.intern), 'd', coalesce((select jsonb_agg(jsonb_build_array(pfad, sha)) from vorstart.dateien), '[]'::jsonb),
     'mb', round(pg_database_size(current_database()) / 1048576.0), 'login', (select jsonb_build_array(login is not null, notfall is not null) from vorstart.intern));
+end $$;
+-- Nur Änderungen seit einem bekannten Stand, dazu Tresorkopf, Garmin-Stand und Eingang. Ohne bekannten Stand alles außer dem Archiv.
+create or replace function public.vs_neu(g text, seit bigint) returns jsonb language plpgsql security definer set search_path = '' as $$
+declare i vorstart.intern; alles boolean;
+begin perform vorstart.pruefen(g);
+  select * into i from vorstart.intern; alles := seit is null or seit < coalesce(i.ab, i.version) or seit > i.version;
+  return jsonb_build_object('v', i.version, 'voll', alles, 'mb', round(pg_database_size(current_database()) / 1048576.0), 'login', jsonb_build_array(i.login is not null, i.notfall is not null),
+    'd', coalesce((select jsonb_agg(jsonb_build_array(d.pfad, d.sha)) from vorstart.dateien d where d.pfad not like 'garmin/archiv/%' and (alles or d.stand > seit or d.pfad in ('tresor.json', 'garmin/stand.json') or d.pfad like 'garmin/in/%')), '[]'::jsonb));
 end $$;
 create or replace function public.vs_lesen(g text, s text[]) returns jsonb language plpgsql security definer set search_path = '' as $$
 begin perform vorstart.pruefen(g);

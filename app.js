@@ -885,13 +885,25 @@ const hot = window.claude && claude.hot, snap = () => hot && hot.snapshot && hot
 if (hot && hot.ready) hot.ready(d => { if (d && (d.meal || d.draft)) { U.meal = d.meal || ''; U.draft = d.draft || null; render(); } });
 let loginAsk = false; Vault.onstate = () => { if (route() === 'daten') render(); const v = Vault.state; if (!loginAsk && v.ok && v.login && !v.login[0] && S.prof && !$('#dlg').open) { loginAsk = true; ACT.vlogin(); } };
 connect();
-/* Nach einem Update der Auswertung das Archiv einmal von selbst neu rechnen */
+/* Nach einem Update der Auswertung: Was schon auf dem Gerät liegt, wird hier in Sekunden nachgezogen.
+   Aus dem Archiv geholt wird nur, wofür die Datei wirklich noch einmal gelesen werden muss. Ein abgebrochener Durchlauf macht dort weiter. */
 let revOn = false, revAb = 0;
+function nachziehen() {
+  const nur = new Set(), neu = []; for (const g of Object.values(real.gday)) if (g.roh && g.date === undefined && !g.tech && g.rv !== REV) nur.add(g.roh);
+  for (const a of Object.values(real.acts)) {
+    if (!a.roh || a.rv === REV) continue; const g = a.g, x = g && g.txt || {}, t = g && g.tech || {}, art = G.artOf({ activityType: { typeKey: x['activityType.typeKey'] || '' } });
+    if (!g || !g.tech || a.hist && !a.rec || !a.hist && !a.alle || art && (art.sport !== a.sport || art.trail !== !!a.trail)) { nur.add(a.roh); continue; }
+    const b = {}, off = G.offOf({ startTimeGMT: t.startTimeGMT, startTimeLocal: t.startTimeLocal }), d = off != null ? G.dateOf(a.t0, off) : a.date, k = Object.keys(g.alle || {}).find(q => /directWorkoutRpe$/.test(q)), r = k && g.alle[k], n = Object.keys(x).find(q => /^(Detail: )?description$/.test(q));
+    if (d !== a.date) b.date = d; if (r >= 10 && r <= 100 && !a.urpe) { b.urpe = Math.round(r / 10); if (!a.rpe) b.rpe = b.urpe; } if (n && !a.gnote) { b.gnote = x[n]; if (!a.note) b.note = x[n]; } if (Object.keys(b).length) neu.push([a.id, b]);
+  }
+  return { nur, neu };
+}
 async function autoNeu() {
-  if (revOn || Date.now() < revAb || navigator.onLine === false || demo || !window.Vault || document.hidden || KINDS.some(k => !loaded[k])) return; const v = Vault.state, st = S.gday.stand; if (!v.ok || v.open || !v.garmin.an || v.garmin.wartet || !st || st.rev === REV) return;
-  /* Was schon mit diesem Stand gerechnet ist, wird übersprungen. Ein abgebrochener Durchlauf macht deshalb dort weiter. */
-  revOn = true; const fertig = new Set([...Object.values(real.acts), ...Object.values(real.gday)].filter(x => x && x.rv === REV && x.roh).map(x => x.roh)); let viel = false;
-  try { const n = await Vault.neu((i, m) => { if (!viel && m > 8) { viel = true; toast(`${m} Garmin-Dateien werden mit der neuen Auswertung durchgerechnet. Lass die App kurz offen.`); } }, fertig); if (viel) toast(`${n} Garmin-Dateien neu ausgewertet.`); await put('gday', 'stand', { ...real.gday.stand, rev: REV }, 2); } catch (e) { revOn = false; revAb = Date.now() + 10 * 60e3; }
+  if (revOn || Date.now() < revAb || navigator.onLine === false || demo || !window.Vault || document.hidden || KINDS.some(k => !loaded[k])) return; const v = Vault.state, st = real.gday.stand; if (!v.ok || v.open || !v.garmin.an || v.garmin.wartet || !st || st.rev === REV) return;
+  revOn = true; try {
+    const { nur, neu } = nachziehen(); for (const [id, b] of neu) if (real.acts[id] && !await put('acts', id, { ...real.acts[id], ...b }, 2)) throw noSave();
+    if (nur.size) { if (nur.size > 8) toast(`${nur.size} ältere Garmin-Dateien werden einmal neu gelesen.`); await Vault.neu(null, nur); } await put('gday', 'stand', { ...real.gday.stand, rev: REV }, 2);
+  } catch (e) { revOn = false; revAb = Date.now() + 10 * 60e3; }
 }
 if (window.Vault) { setInterval(autoNeu, 15e3); Vault.onbox = garminBox; Vault.onboxdone = n => toast(n === 1 ? 'Neue Garmin-Daten übernommen.' : `${n} Garmin-Pakete übernommen.`); }
 }

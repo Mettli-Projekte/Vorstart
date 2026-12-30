@@ -1,6 +1,6 @@
 /* Nur Programmdateien im Offline-Speicher, nie Daten.
    Jede Version hat eigene Adressen (?v=…). So kann nie eine alte Datei mit einer neuen gemischt laufen, auch wenn der Browser noch etwas Altes gespeichert hat. */
-const V = '14', NAME = 'vorstart-' + V;
+const V = '15', NAME = 'vorstart-' + V;
 const FILES = ['./', ...['fit', 'core', 'body', 'lex', 'garmin', 'store', 'app'].map(x => `${x}.js?v=${V}`), 'manifest.webmanifest', 'fonts/hanken-grotesk.woff2', 'fonts/jetbrains-mono.woff2', 'vendor/fflate.js', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(NAME).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x.startsWith('vorstart-') && x !== NAME).map(x => caches.delete(x)))).then(() => self.clients.claim())));

@@ -119,5 +119,5 @@ function state(G, days, acts, p, t) {
   const hi = x => x.z != null && x.nn >= 2 && x.z > 1, up = hi(night) && night.d / night.B.m > .02, sick = up && resp.z != null && resp.z > 1.5 && resp.d >= .8;
   return { any: Object.keys(G).length, N, night, resp, spo2, rhr, up, sick, rhythm: rhythm(G, t), eff: eff(acts, p, t) };
 }
-root.Garmin = { dateOf, catalog, pair, label, flat, walk, parseDay, mergeDay, metaOf, fromMeta, nightHr, calm, rhythm, links, eff, state, series, trend, spear, STEP, day0, find };
+root.Garmin = { dateOf, artOf, offOf, catalog, pair, label, flat, walk, parseDay, mergeDay, metaOf, fromMeta, nightHr, calm, rhythm, links, eff, state, series, trend, spear, STEP, day0, find };
 })(typeof window !== 'undefined' ? window : globalThis);

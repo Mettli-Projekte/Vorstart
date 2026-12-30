@@ -68,7 +68,7 @@ async function write(path, d) {
 /* Vorstart kann in zwei Tabs offen sein (oder als App und im Browser). Jeder Tab erfährt, was der andere gespeichert hat. */
 const kanal = 'BroadcastChannel' in window ? new BroadcastChannel('vorstart') : null, melden = names => { if (kanal && names.length) kanal.postMessage({ docs: names }); }, meldeKopf = () => { if (kanal) kanal.postMessage({ kopf: 1 }); };
 if (kanal) kanal.onmessage = e => { if (!K) return; queue(async () => {
-  if (e.data.kopf) { V = await get('meta', 'vault') || V; const s = await get('meta', 'sync'); cfg = s ? await open('sync', s) : null; if (cfg) cfg.last = null; if (Vault.onstate) Vault.onstate(); return; }
+  if (e.data.kopf) { V = await get('meta', 'vault') || V; const s = await get('meta', 'sync'); cfg = s ? await open('sync', s) : null; geladen = false; if (Vault.onstate) Vault.onstate(); return; }
   const P = []; for (const n of e.data.docs || []) { const r = await get('docs', n); if (!r) continue; const o = await open(n, r.c), m = mem.get(o.p); recs.set(n, r); if (!m || o.t >= m.t) { mem.set(o.p, { d: freeze(o.d), t: o.t }); P.push(o.p); } } if (P.length) fire(P);
 }); };
 let chain = Promise.resolve();
@@ -86,7 +86,7 @@ async function rpc(c, name, args) {
   let r; try { r = await fetch(`${c.url}/rest/v1/rpc/${name}`, { method: 'POST', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', headers: { apikey: c.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ g: c.geheim, ...args }) }); } catch (e) { throw err('Keine Verbindung zu Supabase. Falls das länger so bleibt: Prüfe dort, ob dein Projekt pausiert ist.', 'offline'); }
   if (r.ok) return r.json(); const m = await r.json().catch(() => ({}));
   const zu = m.code === '28000' || m.message === 'zugang';
-  throw Object.assign(err(zu ? 'Dieses Gerät ist nicht angemeldet.' : r.status === 401 ? 'Der Supabase-Schlüssel stimmt nicht.' : r.status === 404 ? 'In diesem Projekt fehlt die Einrichtung. Führe zuerst einrichten.sql im SQL Editor aus.' : r.status === 429 ? 'Supabase bremst gerade. Später erneut.' : m.code === '25006' || m.code === '53100' ? 'Die Datenbank ist voll und nimmt nichts mehr an. Deine Änderungen bleiben auf diesem Gerät.' : m.code === '57014' ? 'Supabase war zu langsam. Der nächste Abgleich macht weiter.' : r.status >= 500 && !m.message ? 'Supabase antwortet nicht. Prüfe dort, ob dein Projekt pausiert ist.' : 'Supabase-Fehler ' + r.status + (m.message ? ': ' + m.message : '')), { status: r.status === 401 || r.status === 404 ? 400 : r.status, code: zu ? 'zugang' : undefined });
+  throw Object.assign(err(zu ? 'Dieses Gerät ist nicht angemeldet.' : r.status === 401 ? 'Der Supabase-Schlüssel stimmt nicht.' : r.status === 404 ? 'In diesem Projekt fehlt die Einrichtung. Führe zuerst einrichten.sql im SQL Editor aus.' : r.status === 429 ? 'Supabase bremst gerade. Später erneut.' : m.code === '25006' || m.code === '53100' ? 'Die Datenbank ist voll und nimmt nichts mehr an. Deine Änderungen bleiben auf diesem Gerät.' : m.code === '57014' ? 'Supabase war zu langsam. Der nächste Abgleich macht weiter.' : r.status >= 500 && !m.message ? 'Supabase antwortet nicht. Prüfe dort, ob dein Projekt pausiert ist.' : 'Supabase-Fehler ' + r.status + (m.message ? ': ' + m.message : '')), { status: r.status === 401 || r.status === 404 ? 400 : r.status, code: zu ? 'zugang' : r.status === 404 ? 'fehlt' : undefined });
 }
 let sbMb = null, sbLogin = null;  /* sbLogin: [Passwort hinterlegt, Wiederherstellungscode hinterlegt] */
 async function sbApi(path, o, c) {
@@ -185,11 +185,15 @@ async function empty() {
   boxing = false;
 }
 const gleich = (a, b) => { const f = o => JSON.stringify(o, (k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort((x, y) => x[0] < y[0] ? -1 : 1)) : v); return f(a) === f(b); };
+/* Supabase liefert nur, was sich seit dem letzten bekannten Stand geändert hat, dazu den Garmin-Eingang. Einmal pro Woche zur Kontrolle alles. */
+let geladen = false, altSql = false, gemerkt = false;
+async function sbNeu(seit) { if (altSql) return null; try { const l = await rpc(cfg, 'vs_neu', { seit: seit == null ? null : +seit }); sbMb = l.mb; sbLogin = l.login || null; return l; } catch (e) { if (e.code !== 'fehlt') throw e; altSql = true; return null; } }
 async function round() {
-  const R = '/repos/' + cfg.repo + '/git', head = (await api(`${R}/ref/heads/${encodeURIComponent(cfg.branch)}`)).object.sha;
+  const R = '/repos/' + cfg.repo + '/git'; let head = (await api(`${R}/ref/heads/${encodeURIComponent(cfg.branch)}`)).object.sha;
   let base = (await api(`${R}/commits/${head}`)).tree.sha, pushHead = false;
-  if (head !== cfg.last) {
-    const tree = await api(`${R}/trees/${base}?recursive=1`); if (tree.truncated) throw err('Datenrepo ist zu groß für den Abgleich.');
+  if (head !== cfg.last || !geladen) {
+    let tree, voll = true; const n = cfg.typ === 'sb' ? await sbNeu(Date.now() - (cfg.vollAm || 0) > 7 * 864e5 ? null : cfg.last) : null;
+    if (n) { head = base = String(n.v); voll = n.voll; tree = { tree: n.d.map(([a, b]) => ({ path: a, sha: b, type: 'blob' })) }; if (voll) cfg.vollAm = Date.now(); } else tree = await api(`${R}/trees/${base}?recursive=1`); if (tree.truncated) throw err('Datenrepo ist zu groß für den Abgleich.');
     const vt = tree.tree.find(x => x.path === 'tresor.json');
     if (vt && vt.sha !== await gitSha(headTxt(V))) {
       const h = checkHead(JSON.parse(dec.decode(un64((await api(`${R}/blobs/${vt.sha}`)).content))));
@@ -198,8 +202,8 @@ async function round() {
       if (h.rev >= V.rev) { V = h; await store('meta', [['vault', V]]); } else pushHead = true;
     } else if (!vt) pushHead = true;
     inbox = new Map(tree.tree.filter(x => x.type === 'blob' && /^garmin\/in\/[0-9a-f]{40}\.bin$/.test(x.path)).map(x => [x.path.slice(10, -4), x.sha]));
-    archive = new Map(tree.tree.filter(x => x.type === 'blob' && x.path.startsWith('garmin/archiv/')).map(x => [x.path.slice(14, -4), x.sha]));
-    const gs = tree.tree.find(x => x.path === 'garmin/stand.json'); if (gs && gs.sha !== gstSha) try { const b = await api(`${R}/blobs/${gs.sha}`), o = JSON.parse(dec.decode(un64(b.content))); gst = { at: o.at, ok: !!o.ok, code: o.code || null, voll: !!o.voll, bis: o.dayTo || null, akt: Array.isArray(o.a) ? o.a.length : null }; gstSha = gs.sha; } catch (e) { if (e.code === 'offline') throw e; }
+    if (!n) archive = new Map(tree.tree.filter(x => x.type === 'blob' && x.path.startsWith('garmin/archiv/')).map(x => [x.path.slice(14, -4), x.sha]));
+    const gs = tree.tree.find(x => x.path === 'garmin/stand.json'); if (gs && gs.sha !== gstSha) try { const b = await api(`${R}/blobs/${gs.sha}`), o = JSON.parse(dec.decode(un64(b.content))); gst = { at: o.at, ok: !!o.ok, code: o.code || null, voll: !!o.voll, bis: o.dayTo || null, akt: Array.isArray(o.a) ? o.a.length : null }; gstSha = gs.sha; cfg.gst = [gst, gstSha]; } catch (e) { if (e.code === 'offline') throw e; }
     const rem = tree.tree.filter(x => x.type === 'blob' && /^d\/[0-9a-f]{64}$/.test(x.path)).map(x => ({ name: x.path.slice(2), sha: x.sha })), seen = new Set(rem.map(x => x.name));
     const need = rem.filter(x => { const r = recs.get(x.name); return !r || x.sha !== r.sha && x.sha !== r.base; }), put = [], paths = []; let got; try { got = await blobs(need); } catch (e) { if (e.code === 'weg') return false; throw e; } let kaputt = 0;
     await queue(async () => {
@@ -217,14 +221,14 @@ async function round() {
         else { w = { c, sha: x.sha, base: x.sha, dirty: 0 }; mem.set(o.p, { d: freeze(o.d), t: o.t }); }
         recs.set(x.name, w); put.push([x.name, w]); paths.push(o.p);
       }
-      for (const [n, r] of recs) if (!r.dirty && !seen.has(n)) { r.dirty = 1; r.base = null; put.push([n, r]); }
+      if (voll) for (const [n, r] of recs) if (!r.dirty && !seen.has(n)) { r.dirty = 1; r.base = null; put.push([n, r]); }
       if (put.length) { await store('docs', put); melden(put.map(x => x[0])); } defekt = kaputt;
     });
-    if (paths.length) fire(paths);
+    if (paths.length) fire(paths); geladen = true;
   }
   const out = [...recs].filter(x => x[1].dirty).map(([n, r]) => [n, r.c, r.sha]);
   const gone = [...kill].filter(([n, sha]) => inbox.get(n) === sha).map(x => x[0]);
-  if (!out.length && !pushHead && !gone.length) { cfg.last = inbox.size ? null : head; await saveCfg(); return true; }
+  if (!out.length && !pushHead && !gone.length) { const z = cfg.typ === 'sb' || !inbox.size ? head : null; if (z !== cfg.last || !gemerkt) { cfg.last = z; await saveCfg(); gemerkt = true; } return true; }
   const ent = out.map(x => ({ path: 'd/' + x[0], mode: '100644', type: 'blob', content: x[1] })); if (pushHead) ent.push({ path: 'tresor.json', mode: '100644', type: 'blob', content: headTxt(V) });
   /* Nichts wird gelöscht: Das Original wandert unverändert und verschlüsselt ins Archiv */
   for (const n of gone) ent.push({ path: `garmin/archiv/${n}.bin`, mode: '100644', type: 'blob', sha: inbox.get(n) }, { path: `garmin/in/${n}.bin`, mode: '100644', type: 'blob', sha: null });
@@ -233,7 +237,8 @@ async function round() {
   try { await api(`${R}/refs/heads/${encodeURIComponent(cfg.branch)}`, { method: 'PATCH', body: { sha: com.sha, force: false } }); } catch (e) { if (e.status === 422 || e.status === 409) return false; throw e; }
   await queue(async () => { const put = []; for (const [n, , sha] of out) { const r = recs.get(n); r.base = sha; if (r.sha === sha) r.dirty = 0; put.push([n, r]); } await store('docs', put); });
   for (const n of gone) { if (archive) archive.set(n, inbox.get(n)); inbox.delete(n); kill.delete(n); }
-  cfg.last = inbox.size ? null : com.sha; await saveCfg(); return ![...recs.values()].some(r => r.dirty) || true;
+  /* Unser eigener Schreibvorgang ist der neue Stand, die Liste muss dafür nicht neu geholt werden */
+  cfg.last = cfg.typ === 'sb' || !inbox.size ? com.sha : null; await saveCfg(); return ![...recs.values()].some(r => r.dirty) || true;
 }
 const saveCfg = async () => { if (cfg && cfg.typ === 'sb') ortSet(cfg); await store('meta', [['sync', cfg ? await seal('sync', cfg) : undefined]]); };
 /* Nachweis vormerken und nach dem nächsten Abgleich hinterlegen. Gilt nur, solange der Tresorkopf derselbe ist, damit ein altes Passwort kein neues überschreibt. */
@@ -262,7 +267,7 @@ async function enter(master, keep) {
 async function load() {
   mem.clear(); recs.clear();
   for (const [n, r] of await all('docs')) { let o; try { o = await open(n, r.c); } catch (e) { defekt++; continue; } mem.set(o.p, { d: freeze(o.d), t: o.t }); recs.set(n, r); } /* Fehlendes holt der Abgleich neu */
-  const s = await get('meta', 'sync'); try { cfg = s ? await open('sync', s) : null; } catch (e) { cfg = null; } if (cfg && cfg.typ === 'sb') cfg.last = null;
+  const s = await get('meta', 'sync'); try { cfg = s ? await open('sync', s) : null; } catch (e) { cfg = null; } geladen = false; if (cfg && cfg.gst) [gst, gstSha] = cfg.gst; /* Kurzstand des letzten Abrufs, spart das erneute Holen */
   if (cfg) { state.text = 'Bereit zum Abgleich'; sync(); }
 }
 async function create(pass, keep) {
@@ -323,10 +328,10 @@ const Vault = window.Vault = {
     const sha = archive.get(name); if (!sha) throw err('Original nicht im Archiv gefunden.'); let b; try { b = await api(`/repos/${cfg.repo}/git/blobs/${sha}`); } catch (e) { if (e.status !== 404 || nochmal) throw e; archive = null; return Vault.roh(name, true); } return unseal(x.d.jwk, x.d.kid, name, dec.decode(un64(b.content)));
   },
   /* Alle Originale noch einmal auswerten, etwa nach einer Verbesserung der App. Eigene Angaben bleiben. */
-  async neu(step, fertig) {
+  async neu(step, nur) {
     const x = mem.get(GKEY); if (!cfg || !x || !x.d) throw err('Garmin ist nicht verbunden.'); if (boxing) throw err('Gerade wird schon eingelesen.'); boxing = true; let n = 0;
     try {
-      const t = await api(`/repos/${cfg.repo}/git/trees/${encodeURIComponent(cfg.branch)}?recursive=1`), l = t.tree.filter(y => y.type === 'blob' && y.path.startsWith('garmin/archiv/')).map(y => ({ name: y.path.slice(14, -4), sha: y.sha })).filter(y => !fertig || !fertig.has(y.name)); if (step) step(0, l.length);
+      const t = await api(`/repos/${cfg.repo}/git/trees/${encodeURIComponent(cfg.branch)}?recursive=1`), l = t.tree.filter(y => y.type === 'blob' && y.path.startsWith('garmin/archiv/')).map(y => ({ name: y.path.slice(14, -4), sha: y.sha })).filter(y => !nur || nur.has(y.name)); if (step) step(0, l.length);
       for (let i = 0; i < l.length; i += 8) { const part = l.slice(i, i + 8), got = await blobs(part), list = []; for (const p of part) try { const o = await unseal(x.d.jwk, x.d.kid, p.name, got.get(p.name)); o._roh = p.name; list.push(o); } catch (e) { /* zählt nicht mit */ }
         n += list.length - (await Vault.onbox(list, true) || 0); if (step) step(Math.min(i + 8, l.length), l.length); }
     } finally { boxing = false; } later(); return n;

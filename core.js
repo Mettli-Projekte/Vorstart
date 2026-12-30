@@ -207,6 +207,21 @@ function fieldStats(list, num) {
     if (m.$) for (const [n, v] of Object.entries(m.$)) if (typeof v === 'number') add(n, v); else if (v) T[n] = String(v); }
   const o = {}; for (const [n, s] of Object.entries(S)) o[n] = s[3] === 1 || s[1] === s[2] ? rnd(s[2]) : [rnd(s[0] / s[3]), rnd(s[1]), rnd(s[2]), s[3]]; return { o, T };
 }
+/* Alle Werte der Originaldatei unter ihrem heutigen Namen, ohne etwas neu zu laden. Ältere Auswertungen haben Felder, deren Bedeutung damals offen war, als „nachricht_79.feld_8“ gespeichert.
+   Der Rohwert stand immer schon da, hier bekommt er Name und Einheit. */
+const NF = new WeakMap(), LEER = /^(vO2Max|lactateThreshold|newMaxHeartRate|runningLactate|cyclingLactate|primaryBenefit)/;
+function felder(a) {
+  let o = NF.get(a); if (o) return o; o = {}; const P = root.FitP || {}, num = Object.fromEntries(Object.entries(P).map(([n, [m]]) => [m, n]));
+  const setz = (pre, n, k, v) => {
+    const m = /^feld_(\d+)(_\d+)?$/.exec(k), d = m && P[n] && P[n][1][m[1]]; let nm = k, g = x => x;
+    if (d) { const [x, sc, of] = d.split('|'); nm = x + (m[2] || ''); g = x => typeof x === 'number' ? rnd(x / (+sc || 1) - (+of || 0)) : x; } else if (pre === 'firstbeat.' && /^(an)?aerobic_load$/.test(k)) g = x => x >= 4000 ? rnd(x / 65536) : x;
+    let w = Array.isArray(v) ? [g(v[0]), g(v[1]), g(v[2]), v[3]] : g(v); if (d && /Time(stamp)?$/.test(nm) && typeof w === 'number' && w > 6e8) w = new Date((w + FIT_EPOCH) * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'; if (w === 0 && LEER.test(nm)) w = 'nicht bestimmt'; if (o[pre + nm] == null) o[pre + nm] = w;
+  };
+  for (const [k, v] of Object.entries(a.alle || {})) setz('Datei: ', 18, k.replace(/^Datei: /, ''), v);
+  for (const [k, v] of Object.entries(a.rec || {})) setz('Verlauf: ', 20, k, v);
+  for (const [k, v] of Object.entries(a.fit || {})) { const i = k.indexOf('.'), m = k.slice(0, i), z = /^nachricht_(\d+)$/.exec(m), n = z ? z[1] : num[m]; setz((z && P[z[1]] ? P[z[1]][0] : m) + '.', n, k.slice(i + 1), v); }
+  NF.set(a, o); return o;
+}
 /* w: { sport, trail } überstimmt die Datei, wenn du die Sportart in Garmin Connect geändert hast. Nur bei einer einzelnen Einheit. */
 function parseFit(buf, w) {
   const recs = [], sess = [], lens = [], sets = [], laps = [], rr = [], X = {}, rest = {}, q = (v, k) => v != null ? v / k : null;
@@ -228,7 +243,7 @@ function parseFit(buf, w) {
     const rs = sess.length > 1 && el ? recs.filter(r => r.ts >= t0 && r.ts <= t0 + el) : recs;
     out.push(makeActivity(rs, { t0, sport, trail, tm: s[8] != null ? s[8] / 1000 : null, dist: s[9] != null ? s[9] / 100 : null, kcal: s[11], hr: s[16], hrMax: s[17], asc: s[22], pw: s[20], src: 'FIT-Datei',
       ses: { te: q(s[24], 10), ate: q(s[137], 10), tl: s[168] != null && s[168] > 0 ? s[168] / 65536 : null, tc: q(s[57], 1), tcx: q(s[58], 1), ct: q(s[91], 10), vo: q(s[89], 10), vr: q(s[132], 100), sl: q(s[134], 10), stb: q(s[133], 100), rp: s[37] != null && s[37] & 32768 ? (s[37] & 16383) / 100 : null, cad: q(s[18], 1), re: s[169] != null ? s[169] / 100 : q(s[147], 1), pool: s[44] != null ? s[44] / 100 : null },
-      rr: sess.length > 1 ? null : rr, x: X, all: s, rest, laps: laps.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH < t0 + el - 1)),
+      rr: sess.length > 1 ? null : rr, x: X, all: s, rest: sess.length > 1 && el ? Object.fromEntries(Object.entries(rest).map(([n, l]) => [n, l.filter(x => x[253] == null || x[253] + FIT_EPOCH >= t0 - 5 && x[253] + FIT_EPOCH <= t0 + el + 60)]).filter(x => x[1].length)) : rest, laps: laps.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH < t0 + el - 1)),
       lens: lens.filter(x => x[2] == null || x[2] + FIT_EPOCH >= t0 - 5 && (!el || x[2] + FIT_EPOCH <= t0 + el + 5)), sets }));
   }
   if (!out.length) throw new Error('Keine unterstützte Sportart in der Datei');
@@ -446,7 +461,7 @@ function impactSpike(a, acts, p) {
    Garmin: Nachricht 140, Feld 9 der Originaldatei, Minuten bis zur nächsten harten Einheit. Undokumentiert, Zuordnung aus Garmin-Forum, Runalyze und intervals.icu.
    Fehlt sie: Spanne nach Intensität aus Stanley 2013 (10.1007/s40279-013-0083-4). Locker bis 24 h, Schwelle 24–48 h, hart mindestens 48 h. Gilt für Herz und Kreislauf nach Ausdauertraining. */
 function recTime(a, p) {
-  const f = a.fit || {}, v = f['firstbeat.recoveryTime'] ?? f['firstbeat.feld_9'], m = Array.isArray(v) ? v[2] : v; if (typeof m === 'number' && m > 0 && m <= 7200) return { q: 'garmin', hi: m / 60, lo: m / 60 };
+  const v = felder(a)['firstbeat.recoveryTime'], m = Array.isArray(v) ? v[2] : v; if (typeof m === 'number' && m > 0 && m <= 7200) return { q: 'garmin', hi: m / 60, lo: m / 60 };
   if (a.sport === 'strength' || a.sport === 'other' && !a.hr) return null; let k = null, why = '';
   if (p.lthr && a.hist) { let t = 0, h = 0; for (const [b, s] of Object.entries(a.hist)) { const r = b / p.lthr; if (r >= 1) h += +s; else if (r >= .9) t += +s; } k = h >= 600 ? 2 : t + h >= 600 ? 1 : 0; why = `${Math.round(h / 60)} min über und ${Math.round(t / 60)} min knapp unter deinem Schwellenpuls`; }
   else if (p.lthr && a.hr) { const r = a.hr / p.lthr; k = r >= .97 ? 2 : r >= .87 ? 1 : 0; why = `mittlerer Puls bei ${Math.round(r * 100)} % deiner Schwelle`; }
@@ -569,5 +584,5 @@ function verdict(a, acts, p, planned) {
 /* Geschätztes Maximum nach Epley: Gewicht × (1 + Wiederholungen ÷ 30) */
 const oneRm = (kg, reps) => reps === 1 ? kg : kg * (1 + reps / 30);
 
-root.Core = { swap, swapMin, swapKind, recTime, psi, heatCal, steps, coreTemp, coreStream, hrAt, fuel, rer, split, REST, fitAll, fitMsgs, dfa1, atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
+root.Core = { felder, swap, swapMin, swapKind, recTime, psi, heatCal, steps, coreTemp, coreStream, hrAt, fuel, rer, split, REST, fitAll, fitMsgs, dfa1, atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
 })(typeof window !== 'undefined' ? window : globalThis);

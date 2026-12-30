@@ -74,4 +74,6 @@ Garmin-Originale werden nach dem Einlesen nicht gelöscht, sondern verschlüssel
 
 Bei jeder neuen Version die Nummer in `sw.js` und in den Skript-Adressen in `index.html` gemeinsam erhöhen.
 
+Unter *Profil und Daten → Garmin-Prüfung* steht, welche Werte ankommen, wo jeder ausgewertet wird und welche Garmin nirgends beschreibt. Die Namen nicht dokumentierter FIT-Felder stammen aus [ExifTool](https://exiftool.org/TagNames/Garmin.html), [fit4ruby](https://github.com/scrapper/fit4ruby), [GoldenCheetah](https://github.com/GoldenCheetah/GoldenCheetah), [garmin_mcp](https://github.com/Taxuspt/garmin_mcp) und den Foren von Garmin und Intervals.icu.
+
 `lex.js` ist das Lexikon: zu jedem Garmin-Wert, was er ist, was er bedeutet, was gut oder schlecht ist, was üblich ist und woher die Angabe stammt. Unbekannte Felder werden angezeigt und als unbekannt gekennzeichnet.

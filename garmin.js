@@ -89,6 +89,13 @@ function calm(G, a, acts) {
   for (let i = 4; i < p.length; i++) { if (p[i][0] - p[i - 4][0] > 900) continue; const m = mean(p.slice(i - 4, i + 1).map(x => x[1])); if (m <= ref + 10) return { ref, min: Math.max(0, Math.round((p[i][0] - e) / 60)) }; }
   return { ref, min: null, cut: end < e + 6 * 3600 - 60, over: Math.round((end - e) / 60) };
 }
+/* Nächte, bis der Nachtpuls nach einer Einheit wieder im eigenen üblichen Bereich liegt (Mittel der 28 Nächte davor + eine Streuung).
+   cut: Vorher kam schon wieder eine fordernde Einheit oder es fehlen Nächte, dann lässt es sich nicht sagen. */
+function back(N, a, acts, hard, t) {
+  const v = []; for (let i = 0; i < 28; i++) { const x = N(C.add(a.date, -i)); if (x != null) v.push(x); } const B = base(v); if (!B) return null; const lim = B.m + Math.max(B.sd, 1); let hoch = 0;
+  for (let i = 1; i <= 5; i++) { const d = C.add(a.date, i); if (d > t) return { offen: true, n: i - 1, hoch }; const x = N(d); if (x == null) return { cut: true }; if (x <= lim) return { n: i, hoch, lim, m: B.m }; hoch = Math.max(hoch, x - B.m); if (acts.some(b => b !== a && b.date === d && hard(b))) return { cut: true }; }
+  return { n: 6, hoch, lim, m: B.m };
+}
 /* Schlafrhythmus: Streuung der Schlafmitte über 14 Nächte, in Minuten */
 function rhythm(G, t, n = 14) { const v = []; for (let i = 0; i < n; i++) { const d = C.add(t, -i), g = G[d]; if (g && g.s0) v.push(((g.s0 + g.s1) / 2 - day0(d)) / 60); } return v.length >= 7 ? { sd: sd(v), n: v.length, mid: mean(v) } : { n: v.length }; }
 /* Rangkorrelation */
@@ -119,5 +126,5 @@ function state(G, days, acts, p, t) {
   const hi = x => x.z != null && x.nn >= 2 && x.z > 1, up = hi(night) && night.d / night.B.m > .02, sick = up && resp.z != null && resp.z > 1.5 && resp.d >= .8;
   return { any: Object.keys(G).length, N, night, resp, spo2, rhr, up, sick, rhythm: rhythm(G, t), eff: eff(acts, p, t) };
 }
-root.Garmin = { dateOf, artOf, offOf, catalog, pair, label, flat, walk, parseDay, mergeDay, metaOf, fromMeta, nightHr, calm, rhythm, links, eff, state, series, trend, spear, STEP, day0, find };
+root.Garmin = { back, dateOf, artOf, offOf, catalog, pair, label, flat, walk, parseDay, mergeDay, metaOf, fromMeta, nightHr, calm, rhythm, links, eff, state, series, trend, spear, STEP, day0, find };
 })(typeof window !== 'undefined' ? window : globalThis);

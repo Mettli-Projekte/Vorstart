@@ -416,6 +416,17 @@ function impactSpike(a, acts, p) {
   return old.length ? { max: Math.max(...old), pct: (i.v / Math.max(...old) - 1) * 100 } : null;
 }
 
+/* ---------- Erholungszeit ----------
+   Garmin: Nachricht 140, Feld 9 der Originaldatei, Minuten bis zur nächsten harten Einheit. Undokumentiert, Zuordnung aus Garmin-Forum, Runalyze und intervals.icu.
+   Fehlt sie: Spanne nach Intensität aus Stanley 2013 (10.1007/s40279-013-0083-4). Locker bis 24 h, Schwelle 24–48 h, hart mindestens 48 h. Gilt für Herz und Kreislauf nach Ausdauertraining. */
+function recTime(a, p) {
+  const f = a.fit || {}, v = f['firstbeat.recoveryTime'] ?? f['firstbeat.feld_9'], m = Array.isArray(v) ? v[2] : v; if (typeof m === 'number' && m > 0 && m <= 7200) return { q: 'garmin', hi: m / 60, lo: m / 60 };
+  if (a.sport === 'strength' || a.sport === 'other' && !a.hr) return null; let k = null, why = '';
+  if (p.lthr && a.hist) { let t = 0, h = 0; for (const [b, s] of Object.entries(a.hist)) { const r = b / p.lthr; if (r >= 1) h += +s; else if (r >= .9) t += +s; } k = h >= 600 ? 2 : t + h >= 600 ? 1 : 0; why = `${Math.round(h / 60)} min über und ${Math.round(t / 60)} min knapp unter deinem Schwellenpuls`; }
+  else if (p.lthr && a.hr) { const r = a.hr / p.lthr; k = r >= .97 ? 2 : r >= .87 ? 1 : 0; why = `mittlerer Puls bei ${Math.round(r * 100)} % deiner Schwelle`; }
+  else if (a.rpe) { k = a.rpe >= 8 ? 2 : a.rpe >= 6 ? 1 : 0; why = `deine Anstrengung ${a.rpe} von 10`; } else return null;
+  return { q: 'eigen', k, why, lo: [0, 24, 48][k], hi: [24, 48, 48][k] };
+}
 /* ---------- Belastung ---------- */
 function load(a, p) {
   const h = a.min / 60, R = Math.round;
@@ -532,5 +543,5 @@ function verdict(a, acts, p, planned) {
 /* Geschätztes Maximum nach Epley: Gewicht × (1 + Wiederholungen ÷ 30) */
 const oneRm = (kg, reps) => reps === 1 ? kg : kg * (1 + reps / 30);
 
-root.Core = { psi, heatCal, steps, coreTemp, coreStream, hrAt, fuel, rer, split, REST, fitAll, fitMsgs, dfa1, atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
+root.Core = { recTime, psi, heatCal, steps, coreTemp, coreStream, hrAt, fuel, rer, split, REST, fitAll, fitMsgs, dfa1, atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
 })(typeof window !== 'undefined' ? window : globalThis);

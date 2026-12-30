@@ -4,4 +4,4 @@
 { const P = (typeof window !== 'undefined' ? window : globalThis).FitP, z = (n, name, o) => { P[n] ||= [name, {}]; for (const k in o) P[n][1][k] ||= o[k]; };
   z(20, 'record', { 90: 'performance_condition', 136: 'wrist_heart_rate', 137: 'potential_stamina', 138: 'available_stamina', 140: 'enhancedGradeAdjustedSpeed|1000', 143: 'body_battery', 144: 'strap_heart_rate', 146: 'step_speed_loss|100', 147: 'step_speed_loss_percent|100' });
   z(18, 'session', { 205: 'beginPotentialStamina', 206: 'endPotentialStamina', 207: 'minAvailableStamina', 215: 'beginBodyBattery', 216: 'endBodyBattery' });
-  z(140, 'firstbeat', { 3: 'aerobic_load', 38: 'anaerobic_load', 37: 'activityTrainingLoad|65536', 4: 'aerobicTrainingEffect|10', 20: 'anaerobicTrainingEffect|10', 17: 'performance_condition' }); }
+  z(140, 'firstbeat', { 3: 'aerobic_load', 38: 'anaerobic_load', 37: 'activityTrainingLoad|65536', 4: 'aerobicTrainingEffect|10', 20: 'anaerobicTrainingEffect|10', 17: 'performance_condition', 9: 'recoveryTime' }); }

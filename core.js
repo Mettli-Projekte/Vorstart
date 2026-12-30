@@ -36,16 +36,18 @@ function buildPlan(prof) {
   const mix = clamp(((prof.longRun || 60) - 60) / 75, 0, 1), LR = LONGRUN.map((x, i) => x + (LONGHI[i] - x) * mix);
   const w = p => prof.ftp ? Math.round(prof.ftp * p) : null;
   const watts = (a, b) => prof.ftp ? `${w(a)}–${w(b)} W` : `${Math.round(a * 100)}–${Math.round(b * 100)} % der FTP`;
-  for (let i = 0; i < N; i++) {
-    const mon = add(last, -7 * (N - 1 - i));
+  /* Beginnt das Training früher als 27 Wochen vor dem Rennen, füllen ruhige Grundlagenwochen die Zeit davor. Sie steigern nicht, jede vierte entlastet. */
+  const vor = clamp(Math.floor(diff(monday(start), add(last, -7 * (N - 1))) / 7), 0, 60);
+  for (let w0 = -vor; w0 < N; w0++) {
+    const i = w0 < 0 ? (w0 % 4 + 4) % 4 : w0, mon = add(last, -7 * (N - 1 - w0));
     if (mon < monday(start)) continue;
     const ph = phaseOf(i), dl = isDeload(i), H = weekHours(i, prof), wk = [];
     const cap = prof.weekdayMax || 60;
     const put = (d, sport, title, min, IF, o) => {
       if (d < 5 && min > cap) { min = Math.max(cap, o && o.test ? 50 : 0); if (o && (o.mod || 0) + (o.high || 0) > min * .8 && !o.test) o = { ...o, mod: Math.round((o.mod || 0) * .7), high: Math.round((o.high || 0) * .7) }; } /* deine Werktagsgrenze gilt für jede Einheit */
       if (min < 10) return;
-      const id = 'w' + pad(i + 1) + '-' + d + sport + (o && o.sfx || '');
-      wk.push(Object.assign({ id, week: i, date: add(mon, d), sport, title, min: r5(min), IF, mod: 0, high: 0, load: Math.round(min / 60 * IF * IF * 100), key: false }, o));
+      const id = (w0 < 0 ? 'v' + pad(-w0) : 'w' + pad(i + 1)) + '-' + d + sport + (o && o.sfx || '');
+      wk.push(Object.assign({ id, week: w0, date: add(mon, d), sport, title, min: r5(min), IF, mod: 0, high: 0, load: Math.round(min / 60 * IF * IF * 100), key: false }, o));
     };
     const block = i % 4, flat = prof.terrain === 'flach', bergtag = flat && i < 20 && block === 2;
     const brems = flat ? `Bremskraft: Step-downs oder Bulgarische Kniebeugen, ${bergtag ? '2 Sätze (Sonntag ist Bergtag)' : '3 × 6–8 je Bein'}, 3–4 s absenken` : 'Step-downs, 3 Sekunden absenken';
@@ -118,7 +120,7 @@ function buildPlan(prof) {
       const left = diff(s.date, prof.raceDate); if (left < 1 || s.date < mon) wk.splice(wk.indexOf(s), 1);
       else if (i === N - 2 && left <= 5 && s.min > 60) { s.load = Math.round(s.load * 60 / s.min); s.min = 60; s.mod = Math.min(s.mod, 15); s.key = false; s.steps = ['locker und nur eine Stunde, das Rennen ist nah']; }
     }
-    weeks.push({ i, n: i + 1, start: mon, phase: ph, deload: dl, min: wk.reduce((s, x) => s + x.min, 0) });
+    weeks.push({ i: w0, n: w0 + 1 + vor, of: N + vor, start: mon, phase: ph, deload: dl, min: wk.reduce((s, x) => s + x.min, 0) });
     sessions.push(...wk.filter(s => s.date >= start));
   }
   return { weeks, sessions };

@@ -126,6 +126,30 @@ function buildPlan(prof) {
   return { weeks, sessions };
 }
 
+/* ---------- Einheit tauschen ----------
+   Behält die Art des Reizes (locker, lang, Schwelle, hart, Renntempo) und rechnet Dauer und Ablauf um. Faktoren, Obergrenzen und Intervallformen sind eigene Faustregeln. */
+const TF = { bike: { run: .7, swim: .65 }, run: { bike: 1.3, swim: .9 }, swim: { run: .8, bike: 1.2 }, strength: { run: .9, bike: 1.2, swim: 1 } }, TMAX = { run: 150, bike: 300, swim: 75 };
+const TT = { locker: ['Lauf locker', 'Rad locker', 'Schwimmen locker'], lang: ['Langer Lauf', 'Lange Radfahrt', 'Schwimmen lang'], schwelle: ['Schwellenlauf', 'Rad an der Schwelle', 'Schwimmen zügig'], hart: ['Laufintervalle', 'Radintervalle', 'Schwimmintervalle'], renn: ['Lauf im Renntempo', 'Rad im Renntempo', 'Schwimmen im Renntempo'] };
+const TI = { locker: [.68, .62, .7], lang: [.7, .64, .72], schwelle: [.8, .82, .8], hart: [.82, .84, .82], renn: [.77, .76, .77] };
+const swapKind = s => s.sport === 'strength' ? 'locker' : s.test ? 'schwelle' : s.sfx === 'L' ? 'lang' : s.high >= 5 ? 'hart' : s.mod >= 6 ? /renntempo|wassergefühl|koppellauf|schwimmen kurz|rad-check/i.test(s.title) ? 'renn' : 'schwelle' : 'locker';
+/* Übliche Dauer nach dem Tausch. o: { lauf } längster Lauf der letzten 30 Tage in Minuten */
+function swapMin(s, to, prof, o = {}) {
+  const wd = (day(s.date).getDay() + 6) % 7 < 5; let m = s.min * (TF[s.sport] || {})[to]; m = Math.min(m, TMAX[to], wd ? prof.weekdayMax || 60 : 1e3); if (to === 'run' && o.lauf) m = Math.min(m, Math.max(20, Math.floor(o.lauf * 1.1 / 5) * 5)); return Math.max(20, r5(m));
+}
+function swap(s, to, prof, min) {
+  const k = swapKind(s), x = ['run', 'bike', 'swim'].indexOf(to); if (x < 0 || to === s.sport || s.sport === 'race') return s;
+  const w = (a, b) => prof.ftp ? `${Math.round(prof.ftp * a)}–${Math.round(prof.ftp * b)} W` : `${Math.round(a * 100)}–${Math.round(b * 100)} % der FTP`, L = prof.lthr, hf = (a, b) => L ? `, ${Math.round(L * a)}–${Math.round(L * b)} bpm` : '', ruhig = L ? `, unter ${Math.round(L * .9)} bpm` : '';
+  const warm = min >= 50 ? 15 : min >= 30 ? 10 : 5, cool = min >= 50 ? 10 : 5, ziel = s.min ? (s.high || s.mod || 0) * min / s.min : 0; let mod = 0, high = 0, steps, zone;
+  /* So viele Wiederholungen, wie der alte Reiz verlangt und wie hineinpassen */
+  const reps = (len, rest, lo, hi) => { let n = clamp(Math.round(ziel / len), lo, hi); while (n > 1 && warm + n * len + (n - 1) * rest + cool > min) n--; return n; };
+  if (k === 'locker') { zone = [`Zone 1–2${ruhig}, Gespräch möglich`, w(.56, .7), 'ruhig, sauber'][x]; steps = [['durchgehend locker, du kannst dich unterhalten', 'Anstiege ruhig nehmen oder gehen'], ['durchgehend locker, hohe Trittfrequenz'], ['5 min einschwimmen', 'Technikübungen und lockere Bahnen im Wechsel', 'locker ausschwimmen']][x]; }
+  else if (k === 'lang') { zone = [`Zone 1–2${ruhig}, Puls statt Pace`, w(.56, .72), 'ruhig, gleichmäßig'][x]; const n = Math.max(2, Math.floor((min - 15) / 9)); steps = [['ruhig beginnen, durchgehend locker', min >= 75 ? 'Kohlenhydrate und Wasser mitnehmen, ab der ersten halben Stunde' : 'die letzten 5 min austrudeln'], ['durchgehend gleichmäßig und locker', min >= 75 ? 'Verpflegung wie im Wettkampf üben' : 'hohe Trittfrequenz'], ['10 min einschwimmen', `${n} × 400 m ruhig, 30 s Pause`, 'locker ausschwimmen']][x]; }
+  else if (k === 'hart') { if (x === 2) { const n = reps(2, .5, 4, 12); high = n * 2; steps = [`${warm} min einschwimmen, zuletzt etwas schneller`, `${n} × 100 m schnell, 30 s Pause`, 'locker ausschwimmen']; } else { const n = reps(3, 2, 3, 6); high = n * 3; steps = [`${warm} min einlaufen, am Ende 3 kurze Steigerungen`, `${n} × 3 min hart, aber gleichmäßig, 2 min locker dazwischen`, 'locker auslaufen']; } zone = [`hart, aber gleichmäßig${hf(1, 1.05)} am Ende der Wiederholungen`, w(1.06, 1.15), 'schnell, Technik bleibt sauber'][x]; }
+  else { const rt = k === 'renn', len = ziel < 16 ? 5 : 8; if (x === 2) { const n = reps(4, .5, 3, 10); mod = n * 4; steps = [`${warm} min einschwimmen`, `${n} × 200 m ${rt ? 'im geplanten Renntempo' : 'zügig'}, 20–30 s Pause`, 'locker ausschwimmen']; } else { const n = reps(len, 2, 2, 5); mod = n * len; steps = [`${warm} min einlaufen`, `${n} × ${len} min ${rt ? 'im geplanten Renntempo' : 'knapp unter der Schwelle'}, 2 min locker dazwischen`, 'locker auslaufen']; } zone = rt ? ['geplantes Marathontempo', w(.68, .78), 'geplantes Renntempo'][x] : [`knapp unter dem Schwellenpuls${hf(.95, 1)}`, w(.88, .96), 'zügig, Technik bleibt sauber'][x]; }
+  if (to === 'bike') steps = steps.map(t => t.replace('einlaufen', 'einfahren').replace('auslaufen', 'ausfahren').replace('Steigerungen', 'Antritten').replace('3 kurze Antritten', '3 kurze Antritte'));
+  const IF = TI[k][x]; return { ...s, sport: to, title: TT[k][x], min, IF, mod, high, load: Math.round(min / 60 * IF * IF * 100), key: s.key && k !== 'locker', zone, steps, trail: false, bergtag: false, down: 0, ctrl: false, test: false, fuel: undefined, purpose: `Getauscht statt „${s.title}“. ${{ locker: 'Lockere Zeit für Herz und Kreislauf, nur mit anderen Muskeln.', lang: 'Lange, ruhige Ausdauer mit anderen Muskeln.', schwelle: 'Ähnlich fordernder Reiz an der Schwelle, nur mit anderen Muskeln.', hart: 'Kurzer harter Reiz für die Sauerstoffaufnahme, nur mit anderen Muskeln.', renn: 'Zügiger, kontrollierter Reiz, nur mit anderen Muskeln.' }[k]}`, swap: { sport: s.sport, title: s.title, min: s.min, kind: k } };
+}
+
 /* ---------- FIT ---------- */
 const FIT_EPOCH = 631065600;
 const BT = { 0: [1, 'getUint8', 255], 1: [1, 'getInt8', 127], 2: [1, 'getUint8', 255], 0x83: [2, 'getInt16', 32767], 0x84: [2, 'getUint16', 65535], 0x85: [4, 'getInt32', 2147483647], 0x86: [4, 'getUint32', 4294967295], 0x88: [4, 'getFloat32', null], 0x89: [8, 'getFloat64', null], 0x0a: [1, 'getUint8', 0], 0x8b: [2, 'getUint16', 0], 0x8c: [4, 'getUint32', 0], 0x0d: [1, 'getUint8', 255] };
@@ -545,5 +569,5 @@ function verdict(a, acts, p, planned) {
 /* Geschätztes Maximum nach Epley: Gewicht × (1 + Wiederholungen ÷ 30) */
 const oneRm = (kg, reps) => reps === 1 ? kg : kg * (1 + reps / 30);
 
-root.Core = { recTime, psi, heatCal, steps, coreTemp, coreStream, hrAt, fuel, rer, split, REST, fitAll, fitMsgs, dfa1, atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
+root.Core = { swap, swapMin, swapKind, recTime, psi, heatCal, steps, coreTemp, coreStream, hrAt, fuel, rer, split, REST, fitAll, fitMsgs, dfa1, atPace, heatDays, oneRm, cardio, cardioState, impact, planImpact, impactState, impactSpike, easyV, iso, day, add, diff, monday, clamp, mean, buildPlan, PHASES, N, parseFit, parseXml, parseCsv, makeActivity, load, fitness, recovery, hrvTrend, longestRun, targets, fuelRate, burn, zones, ZN, similar, verdict, dec, hms };
 })(typeof window !== 'undefined' ? window : globalThis);

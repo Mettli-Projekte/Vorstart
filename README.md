@@ -4,7 +4,7 @@ Persönliches Athlete Operating System für Triathlon und Trailrunning: Training
 
 - **Rechnet auf dem Gerät.** Es gibt keinen Server, der Trainingsdaten verarbeitet.
 - **Ende-zu-Ende verschlüsselt.** Auf dem Gerät und beim Abgleich (Supabase oder GitHub) liegt nur Chiffrat.
-- **Keine Fremddienste.** Schriften und Bibliotheken liegen im Repo. Einziger Kontakt nach außen ist dein Supabase-Projekt (oder `api.github.com`), und nur, wenn der Abgleich eingerichtet ist.
+- **Keine Fremddienste ohne dein Zutun.** Schriften und Bibliotheken liegen im Repo. Kontakt nach außen gibt es nur zu deinem Supabase-Projekt (oder `api.github.com`), wenn der Abgleich eingerichtet ist, und zu `intervals.icu`, wenn du die kabellose Übertragung auf die Uhr einrichtest.
 - **Offline nutzbar** und auf dem Home-Bildschirm installierbar.
 
 ## Einrichten mit Supabase
@@ -15,6 +15,8 @@ Persönliches Athlete Operating System für Triathlon und Trailrunning: Training
 4. Unter *Profil und Daten → Mit Supabase verbinden* Projekt-URL und Publishable key eintragen. Ab dann kommt nur noch hinein, wer sich mit dem Tresor-Passwort anmeldet.
 5. Dort „Anmeldung einschalten“, Passwort und Wiederherstellungscode einmal bestätigen und den Anmeldelink kopieren. Er gehört zusammen mit dem Passwort in den Passwortmanager.
 6. Garmin: `supabase/functions/garmin/index.ts` als Edge Function `garmin` anlegen, *Verify JWT* ausschalten, Secret `GARMIN_API_KEY` setzen, in der App „Garmin verbinden“.
+
+7. Training auf die Uhr (optional): siehe unten.
 
 Alle Tabellen liegen in einem Schema, das über die Web-Schnittstelle nicht erreichbar ist.
 
@@ -36,6 +38,14 @@ Der Anmeldelink enthält kein Geheimnis. Das Passwort verlässt das Gerät nicht
 Statt Supabase geht auch ein privates GitHub-Repo: im selben Dialog „Lieber GitHub nutzen“, Fine-grained Token nur für dieses Repo mit *Contents: Read and write*.
 
 Aus der Claude-Version: dort *Alles als JSON* exportieren, hier *Aus Claude-Version übernehmen*. Verläufe einzelner Einheiten sind nicht im JSON, dafür die Trainingsdateien erneut importieren. Die JSON-Datei ist unverschlüsselt und sollte danach gelöscht werden.
+
+## Training auf die Garmin-Uhr
+
+Jede geplante Einheit lässt sich als Garmin-Trainingsdatei (FIT, Typ Workout) laden, einzeln oder für sieben Tage als ZIP. Die Datei gehört per USB in den Ordner `GARMIN/NewFiles` der Uhr.
+
+Kabellos geht es über [Intervals.icu](https://intervals.icu): dort Garmin verbinden, *Upload planned workouts* anhaken und den persönlichen API-Schlüssel in der App eintragen. Gesendet werden Datum, Name, Ablauf und Ziele der geplanten Einheiten für 14 Tage, im Klartext an diesen Dienst. Der Schlüssel liegt verschlüsselt im Tresor und fehlt im offenen JSON-Export. Geändert und gelöscht werden nur Einträge mit der Kennung `vorstart-`.
+
+`uhr.js` enthält die Umrechnung, den FIT-Schreiber und die Übertragung.
 
 ## Verschlüsselung
 
